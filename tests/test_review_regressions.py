@@ -122,10 +122,14 @@ async def test_stream_errors_preserve_backend_diagnostics(bridge_factory, transp
 
     h = await bridge_factory(respond)
     r = await h.client.post("/v1/responses", json={"input": "x", "stream": True})
-    assert r.status_code == 200  # Errors after response.created belong to the SSE stream.
-    es = events(r)
-    assert es[0]["type"] == "response.created" and es[-1]["type"] == "response.failed"
-    assert es[-1]["response"]["error"] == detail
+    if transport == "http":
+        assert r.status_code == 503  # Quick HTTP failures arrive before the stream opens.
+        assert r.json()["error"] == detail
+    else:
+        assert r.status_code == 200  # Errors inside SSE still belong to the SSE stream.
+        es = events(r)
+        assert es[0]["type"] == "response.created" and es[-1]["type"] == "response.failed"
+        assert es[-1]["response"]["error"] == detail
     assert not h.app.state.cache.entries
 
 

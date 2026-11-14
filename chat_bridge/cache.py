@@ -4,7 +4,6 @@ Snapshots are private to the bridge; callers copy messages before modifying them
 An in-flight request owns a strong reference even if its parent is evicted.
 """
 
-import json
 from collections import OrderedDict
 from dataclasses import dataclass
 
@@ -44,11 +43,6 @@ class ResponseCache:
             self.bytes -= entry[1]
         return entry is not None
 
-    def check_history(self, messages):
-        # Known input alone cannot fit. Fail before inference; output size is still unknown.
-        size = len(json.dumps(messages, ensure_ascii=False, separators=(",", ":")).encode())
-        self.check_size(size)
-
     def check_size(self, size):
         if size > self.max_bytes:
             raise APIError(
@@ -59,13 +53,10 @@ class ResponseCache:
                 413,
             )
 
-    def put(self, snapshot, previous_id=None):
-        # Serialized bytes are a budgeting proxy, not a precise measure of Python heap use.
-        size = len(
-            json.dumps(
-                [snapshot.messages, snapshot.response], ensure_ascii=False, separators=(",", ":")
-            ).encode()
-        )
+    def put(self, snapshot, previous_id=None, *, serialized_size):
+        # Prepared before commit, using the history's already-encoded wire size. Budgeting
+        # stays exact for compact JSON, but remains a proxy for Python heap usage.
+        size = serialized_size
         self.check_size(size)
         rid = snapshot.response["id"]
         # Never evict a parent until a successful child is ready and known to fit.

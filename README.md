@@ -57,9 +57,15 @@ Configure the frontend to send `Authorization: Bearer <CHAT_BRIDGE_API_KEY>` and
 funnel's `/v1` base URL. `--cors-origin` takes an exact origin (scheme/host/optional port, no path),
 can be repeated, and requires a configured key. It defaults to no cross-origin access; no wildcard
 origins or cookie credentials are enabled. Preflights allow Authorization, Content-Encoding,
-Content-Type, client-request and session headers; responses expose X-Request-Id and Accept-Encoding.
+Content-Type, client-request and session headers; responses expose X-Request-Id, Accept-Encoding,
+and Retry-After.
 Preflights do not need a token, but actual API calls do, including `/props`, `/health`, and SSE.
 Supply the token to a trusted frontend at runtime; do not embed it in public JavaScript, URLs, or logs.
+With a key configured, local monitoring also needs it (there is no public-health exception):
+
+```sh
+curl --fail -H "Authorization: Bearer $CHAT_BRIDGE_API_KEY" http://127.0.0.1:8090/health
+```
 
 **Remote clients upload media inline by default** (`data:` URLs, optionally with gzip/zstd request
 compression). HTTP(S) media references in their input, tool results, or cached history are rejected
@@ -81,8 +87,13 @@ not restore local privileges upstream. Inline data still works without a URL all
   Completions `[DONE]` sentinel is exposed. Streamed and non-streamed replies use one assembler.
   Typed `response.in_progress` heartbeats are sent every 15 seconds (`--heartbeat-interval`), even
   while waiting for backend headers, a queue/model load/prompt read, or comment-only SSE. Pending
-  backend reads are not cancelled by heartbeat timers. The stream starts with `response.created`;
-  subsequent HTTP/SSE backend errors become `response.failed` with native diagnostics preserved.
+  backend reads are not cancelled by heartbeat timers. Initially, the bridge allows **up to one
+  heartbeat interval** for upstream response preparation before opening downstream SSE. Quick HTTP
+  errors retain their HTTP status, native JSON diagnostics, and `Retry-After`, so status-based
+  clients can retry. A ready, successful upstream opens SSE immediately; a longer header/error-body
+  wait opens it at the deadline with `response.created`. After SSE has opened, later failures use
+  `response.failed` inside HTTP 200. A disconnect during the initial grace period cancels the
+  pending backend request rather than leaving it running.
 - `GET /v1/responses/{id}`, `DELETE /v1/responses/{id}` for cached responses.
 - `GET /v1/models`: upstream model-list proxy. `GET /props`: configured bridge capabilities;
   in the Basalt profile it also proxies native `/props`, preserving Basalt detection and filtering
@@ -201,9 +212,14 @@ recover by resending full input.
   is reached. Use it if clients may refer to older IDs after a successor has completed. With
   `replace`, a *late-starting* sibling cannot use an already-evicted predecessor.
 - Both policies still evict the least-recently-used remaining entries under capacity pressure.
-  Byte accounting uses serialized snapshots, not exact Python heap usage; set a conservative
-  budget. Active requests also consume memory outside this budget. There is no admission limit
-  yet, so this is not an Internet-facing multi-tenant service.
+  Byte accounting uses compact UTF-8 serialized snapshots, not exact Python heap usage; set a
+  conservative budget. History is encoded once per invocation, and those bytes are used for the
+  upstream request while their exact length is reused for preflight/final cache accounting. Only
+  the new assistant message and response need encoding at commit; invocation-only instructions
+  stay outside stored history. Large-history encoding and result preparation run in worker threads,
+  but cache mutation/eviction stays atomic on the event loop. CPython encoding can still contend
+  for the GIL; this is not a hard latency guarantee. Active requests also consume memory outside
+  this budget. There is no admission limit yet, so this is not an Internet-facing multi-tenant service.
 - Failed or unstored generations do not replace the parent. Disconnecting an unfinished stream
   closes the upstream and does not commit it; a generation that finished before the disconnect
   was observed may already have committed. Non-streaming requests can finish after disconnect. `store:false` can read a

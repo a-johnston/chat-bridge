@@ -32,6 +32,36 @@ async def read_limited(response, limit):
     return bytes(body)
 
 
+async def wait_for_headers(request, pending, interval):
+    """Allow quick upstream failures to keep their HTTP status, with a bounded grace period.
+
+    The pending operation is not cancelled on timeout: it becomes part of the SSE producer.
+    A peer that leaves during the grace period must not leave inference running in the back.
+    """
+
+    async def disconnected():
+        while (await request.receive())["type"] != "http.disconnect":
+            pass
+
+    watcher = asyncio.create_task(disconnected())
+    try:
+        done, _ = await asyncio.wait(
+            {pending, watcher}, timeout=interval, return_when=asyncio.FIRST_COMPLETED
+        )
+        if watcher in done:
+            raise APIError(
+                "Client disconnected while waiting for backend headers.",
+                code="client_disconnected",
+                status=499,
+            )
+        if pending in done:
+            pending.result()
+    finally:
+        with anyio.CancelScope(shield=True):
+            watcher.cancel()
+            await asyncio.gather(watcher, return_exceptions=True)
+
+
 async def with_heartbeats(source, interval):
     """Yield None on a wall-clock interval without cancelling a pending upstream read.
 

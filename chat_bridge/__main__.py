@@ -99,7 +99,8 @@ def main():
         type=float,
         default=15,
         help="Seconds between typed response.in_progress SSE keep-alives, even while waiting "
-        "for upstream headers or comment-only heartbeats",
+        "for upstream headers or comment-only heartbeats. Also bounds the initial wait to "
+        "preserve quick upstream HTTP error statuses before opening SSE",
     )
     parser.add_argument(
         "--cors-origin",

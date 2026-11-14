@@ -131,7 +131,7 @@ def validate_media_urls(messages):
                     value = value.get("url")
             elif kind == "file":
                 value = (part.get("file") or {}).get("file_url")
-            if isinstance(value, str) and not value.lower().startswith("data:"):
+            if isinstance(value, str) and value[:5].lower() != "data:":
                 raise APIError(
                     "Remote media URLs are disabled. Upload data: URLs instead, or have the "
                     "operator enable --allow-remote-media-urls with upstream URL restrictions.",

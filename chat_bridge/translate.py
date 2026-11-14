@@ -30,6 +30,9 @@ def fields(value, allowed, param):
 
 def source(value, param):
     value = string(value, param, True)
+    # Do not scan or retain large inline media in urllib's global URL parse cache.
+    if value[:5].lower() == "data:":
+        return value
     try:
         parsed = urlsplit(value)
     except ValueError:

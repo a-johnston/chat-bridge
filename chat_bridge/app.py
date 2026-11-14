@@ -1,3 +1,4 @@
+import asyncio
 import copy
 import json
 from contextlib import aclosing, asynccontextmanager
@@ -8,17 +9,18 @@ from starlette.applications import Starlette
 from starlette.middleware import Middleware
 from starlette.middleware.cors import CORSMiddleware
 from starlette.requests import Request
-from starlette.responses import JSONResponse, StreamingResponse
+from starlette.responses import JSONResponse, Response, StreamingResponse
 from starlette.routing import Route
 
 from .body import json_body
 from .cache import ResponseCache, Snapshot
 from .config import Settings
+from .encoding import chat_payload, json_bytes, snapshot_size
 from .errors import APIError, unsupported, upstream_error
 from .output import Assembler, new_id
 from .security import AccessControl, validate_media_urls
 from .translate import input_messages, request_options, string, validate_tool_history
-from .upstream import chat_events, parse_json, read_limited, with_heartbeats
+from .upstream import chat_events, parse_json, read_limited, wait_for_headers, with_heartbeats
 
 SESSION_HEADERS = (
     "x-llm-flow-id",
@@ -66,10 +68,11 @@ def create_app(settings: Settings | None = None, upstream_client: httpx.AsyncCli
             headers["authorization"] = "Bearer " + settings.upstream_api_key
         return headers
 
-    async def open_upstream(request, url, payload=None, headers=None, method="POST"):
+    async def open_upstream(request, url, payload=None, headers=None, method="POST", content=None):
         client = request.app.state.client
+        body = {"json": payload} if content is None else {"content": content}
         built = client.build_request(
-            method, url, json=payload, headers=headers or upstream_headers(request)
+            method, url, **body, headers=headers or upstream_headers(request)
         )
         try:
             return await client.send(built, stream=True)
@@ -85,16 +88,17 @@ def create_app(settings: Settings | None = None, upstream_client: httpx.AsyncCli
             return
         body = await read_limited(response, settings.max_upstream_bytes)
         try:
-            detail = json.loads(body).get("error", {})
-            if not isinstance(detail, dict):
-                detail = {}
-        except (ValueError, AttributeError):
+            detail = parse_json(body).get("error", {})
+        except (APIError, AttributeError):
             detail = {}
-        raise upstream_error(
+        error = upstream_error(
             detail,
             response.status_code if 400 <= response.status_code < 600 else 502,
             fallback=f"Backend returned HTTP {response.status_code}.",
         )
+        if "retry-after" in response.headers:
+            error.headers["retry-after"] = response.headers["retry-after"]
+        raise error
 
     async def responses(request: Request):
         req = await json_body(request, settings.max_body_bytes)
@@ -115,19 +119,23 @@ def create_app(settings: Settings | None = None, upstream_client: httpx.AsyncCli
         validate_tool_history(history)
         if request.state.remote_reason and not settings.allow_remote_media_urls:
             validate_media_urls(history)
-        if req.get("store", True):
-            cache.check_history(history)
-        payload["messages"] = copy.deepcopy(history)
         # Responses instructions replace, rather than inherit from, the preceding response.
-        if req.get("instructions") is not None:
-            instructions = string(req["instructions"], "instructions")
-            payload["messages"].insert(0, {"role": "system", "content": instructions})
+        instructions = req.get("instructions")
+        if instructions is not None:
+            string(instructions, "instructions")
         session = next(
             (request.headers[h] for h in SESSION_HEADERS if request.headers.get(h)), None
         )
         if session is None:
             session = req.get("session_id", parent.session_id if parent else new_id("flow"))
         string(session, "session_id", True)
+        # Reuse the exact UTF-8 history byte count from the wire encoding for both cache
+        # checks. In particular, never make httpx encode this large object a second time.
+        body, history_size = await anyio.to_thread.run_sync(
+            chat_payload, payload, history, instructions
+        )
+        if req.get("store", True):
+            cache.check_size(history_size)
         headers = upstream_headers(request)
         headers["x-session-id"] = session
         rid = new_id("resp")
@@ -147,37 +155,55 @@ def create_app(settings: Settings | None = None, upstream_client: httpx.AsyncCli
             if alias and aliases.get(alias) == rid:
                 del aliases[alias]
 
-        def commit(response):
-            if req.get("store", True):
-                cache.put(
-                    Snapshot(
-                        history + [copy.deepcopy(assembler.message)], response, session, model
-                    ),
-                    previous,
-                )
+        def encode_result(response):
+            data = json_bytes(response)
+            if not req.get("store", True):
+                return data, None, 0
+            message = copy.deepcopy(assembler.message)
+            size = snapshot_size(history_size, len(history), len(json_bytes(message)), len(data))
+            return data, Snapshot(history + [message], response, session, model), size
+
+        async def commit(response):
+            if stream and not req.get("store", True):
+                return None
+            data, snapshot, size = await anyio.to_thread.run_sync(encode_result, response)
+            await anyio.lowlevel.checkpoint_if_cancelled()
+            if snapshot is not None:
+                # No await during mutation/eviction: a cancelled preparation never evicts a parent.
+                cache.put(snapshot, previous, serialized_size=size)
+            return data
 
         upstream = None
+        handshake = None
+
+        async def cleanup():
+            release()
+            with anyio.CancelScope(shield=True):
+                if handshake is not None:
+                    if not handshake.done():
+                        handshake.cancel()
+                    await asyncio.gather(handshake, return_exceptions=True)
+                if upstream is not None:
+                    await upstream.aclose()
+
         if not stream:
             try:
                 upstream = await open_upstream(
-                    request, settings.endpoint("chat/completions"), payload, headers
+                    request, settings.endpoint("chat/completions"), headers=headers, content=body
                 )
                 await check_upstream(upstream)
                 raw = await read_limited(upstream, settings.max_upstream_bytes)
                 assembler.feed(parse_json(raw), collected=True)
                 response = assembler.finish()
-                commit(response)
-                return JSONResponse(response, headers={"x-request-id": rid})
+                data = await commit(response)
+                return Response(data, media_type="application/json", headers={"x-request-id": rid})
             finally:
-                release()
-                if upstream is not None:
-                    with anyio.CancelScope(shield=True):
-                        await upstream.aclose()
+                await cleanup()
 
-        async def upstream_chunks():
+        async def prepare_upstream():
             nonlocal upstream
             upstream = await open_upstream(
-                request, settings.endpoint("chat/completions"), payload, headers
+                request, settings.endpoint("chat/completions"), headers=headers, content=body
             )
             await check_upstream(upstream)
             content_type = upstream.headers.get("content-type", "").split(";")[0].strip()
@@ -187,6 +213,22 @@ def create_app(settings: Settings | None = None, upstream_client: httpx.AsyncCli
                     code="invalid_upstream_response",
                     status=502,
                 )
+
+        handshake = asyncio.create_task(prepare_upstream())
+        try:
+            # Keep ordinary HTTP errors (and retry headers) if they arrive promptly. After
+            # this bounded grace period the stream owns the pending request and its errors.
+            await wait_for_headers(request, handshake, settings.heartbeat_interval)
+            if handshake.done():
+                handshake.result()
+        except BaseException as exc:
+            if isinstance(exc, APIError):
+                exc.headers.setdefault("x-request-id", rid)
+            await cleanup()
+            raise
+
+        async def upstream_chunks():
+            await handshake
             async for chunk in chat_events(upstream, settings.max_upstream_bytes):
                 yield chunk
 
@@ -206,7 +248,7 @@ def create_app(settings: Settings | None = None, upstream_client: httpx.AsyncCli
                         for event in assembler.drain():
                             yield sse(event)
                 response = assembler.finish()
-                commit(response)
+                await commit(response)
                 for event in assembler.drain():
                     yield sse(event)
                 assembler.emit("response." + response["status"], response=response)
@@ -227,10 +269,7 @@ def create_app(settings: Settings | None = None, upstream_client: httpx.AsyncCli
                 for event in assembler.drain():
                     yield sse(event)
             finally:
-                release()
-                if upstream is not None:
-                    with anyio.CancelScope(shield=True):
-                        await upstream.aclose()
+                await cleanup()
 
         return StreamingResponse(
             generate(),
@@ -353,7 +392,7 @@ def create_app(settings: Settings | None = None, upstream_client: httpx.AsyncCli
         return JSONResponse({"status": "ok"})
 
     async def api_error(request, error):
-        headers = {}
+        headers = dict(error.headers)
         if error.status == 415:
             headers["accept-encoding"] = "identity, gzip, zstd"
         if error.status == 401:
@@ -389,7 +428,7 @@ def create_app(settings: Settings | None = None, upstream_client: httpx.AsyncCli
                     "X-Client-Request-Id",
                     *SESSION_HEADERS,
                 ],
-                expose_headers=["X-Request-Id", "Accept-Encoding"],
+                expose_headers=["X-Request-Id", "Accept-Encoding", "Retry-After"],
             ),
             Middleware(AccessControl, api_key=settings.api_key),
         ],
