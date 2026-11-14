@@ -16,7 +16,7 @@ async def create(h, **body):
 
 
 async def test_chain_instructions_settings_and_session(bridge_factory):
-    h = await bridge_factory()
+    h = await bridge_factory(cache_policy="replace")
     first = await create(h, instructions="First instruction", temperature=0.2)
     second = await create(h, previous_response_id=first["id"], input="Next")
     request, body = h.requests[1]
@@ -78,7 +78,7 @@ async def test_parallel_children_capture_parent_before_eviction(bridge_factory):
             await release.wait()
         return completion()
 
-    h = await bridge_factory(respond)
+    h = await bridge_factory(respond, cache_policy="replace")
     root = await create(h, input="root")
     unrelated = await create(h, input="root")
     a = asyncio.create_task(create(h, previous_response_id=root["id"], input="branch a"))

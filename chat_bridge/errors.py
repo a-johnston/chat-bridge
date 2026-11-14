@@ -17,5 +17,19 @@ class APIError(Exception):
         }
 
 
+def upstream_error(detail, status=502, fallback="Backend returned an error."):
+    if isinstance(detail, str):
+        detail = {"message": detail}
+    if not isinstance(detail, dict):
+        detail = {}
+    return APIError(
+        detail.get("message") or fallback,
+        detail.get("param"),
+        detail.get("code") or "upstream_error",
+        status,
+        details=detail,
+    )
+
+
 def unsupported(message, param):
     raise APIError(message, param, "unsupported_parameter")

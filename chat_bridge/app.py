@@ -1,11 +1,12 @@
 import copy
-import hmac
 import json
-from contextlib import asynccontextmanager
+from contextlib import aclosing, asynccontextmanager
 
 import anyio
 import httpx
 from starlette.applications import Starlette
+from starlette.middleware import Middleware
+from starlette.middleware.cors import CORSMiddleware
 from starlette.requests import Request
 from starlette.responses import JSONResponse, StreamingResponse
 from starlette.routing import Route
@@ -13,10 +14,11 @@ from starlette.routing import Route
 from .body import json_body
 from .cache import ResponseCache, Snapshot
 from .config import Settings
-from .errors import APIError, unsupported
+from .errors import APIError, unsupported, upstream_error
 from .output import Assembler, new_id
+from .security import AccessControl, validate_media_urls
 from .translate import input_messages, request_options, string, validate_tool_history
-from .upstream import chat_events, parse_json, read_limited
+from .upstream import chat_events, parse_json, read_limited, with_heartbeats
 
 SESSION_HEADERS = (
     "x-llm-flow-id",
@@ -52,15 +54,14 @@ def create_app(settings: Settings | None = None, upstream_client: httpx.AsyncCli
                 app.state.client = client
                 yield
 
-    def authenticate(request):
-        if settings.api_key and not hmac.compare_digest(
-            request.headers.get("authorization", "").encode(),
-            ("Bearer " + settings.api_key).encode(),
-        ):
-            raise APIError("Invalid bridge API key.", code="invalid_api_key", status=401)
-
-    def upstream_headers():
-        headers = {"content-type": "application/json"}
+    def upstream_headers(request):
+        # Always mark the hop as proxied, even for a local client. Never let an upstream
+        # mistake the bridge's loopback connection for direct local access. Do not trust
+        # or reflect a client-supplied forwarding chain.
+        headers = {
+            "content-type": "application/json",
+            "x-forwarded-for": request.client.host if request.client else "unknown",
+        }
         if settings.upstream_api_key:
             headers["authorization"] = "Bearer " + settings.upstream_api_key
         return headers
@@ -68,7 +69,7 @@ def create_app(settings: Settings | None = None, upstream_client: httpx.AsyncCli
     async def open_upstream(request, url, payload=None, headers=None, method="POST"):
         client = request.app.state.client
         built = client.build_request(
-            method, url, json=payload, headers=headers or upstream_headers()
+            method, url, json=payload, headers=headers or upstream_headers(request)
         )
         try:
             return await client.send(built, stream=True)
@@ -82,23 +83,20 @@ def create_app(settings: Settings | None = None, upstream_client: httpx.AsyncCli
     async def check_upstream(response):
         if response.is_success:
             return
-        body = await read_limited(response, settings.max_body_bytes)
+        body = await read_limited(response, settings.max_upstream_bytes)
         try:
             detail = json.loads(body).get("error", {})
             if not isinstance(detail, dict):
                 detail = {}
         except (ValueError, AttributeError):
             detail = {}
-        raise APIError(
-            detail.get("message", f"Backend returned HTTP {response.status_code}."),
-            detail.get("param"),
-            detail.get("code") or "upstream_error",
+        raise upstream_error(
+            detail,
             response.status_code if 400 <= response.status_code < 600 else 502,
-            details=detail,
+            fallback=f"Backend returned HTTP {response.status_code}.",
         )
 
     async def responses(request: Request):
-        authenticate(request)
         req = await json_body(request, settings.max_body_bytes)
         previous = req.get("previous_response_id")
         if previous is not None:
@@ -115,6 +113,10 @@ def create_app(settings: Settings | None = None, upstream_client: httpx.AsyncCli
         history = copy.deepcopy(parent.messages) if parent else []
         history.extend(input_messages(req.get("input", []), settings.caps))
         validate_tool_history(history)
+        if request.state.remote_reason and not settings.allow_remote_media_urls:
+            validate_media_urls(history)
+        if req.get("store", True):
+            cache.check_history(history)
         payload["messages"] = copy.deepcopy(history)
         # Responses instructions replace, rather than inherit from, the preceding response.
         if req.get("instructions") is not None:
@@ -126,7 +128,7 @@ def create_app(settings: Settings | None = None, upstream_client: httpx.AsyncCli
         if session is None:
             session = req.get("session_id", parent.session_id if parent else new_id("flow"))
         string(session, "session_id", True)
-        headers = upstream_headers()
+        headers = upstream_headers(request)
         headers["x-session-id"] = session
         rid = new_id("resp")
         headers["x-client-request-id"] = rid
@@ -155,48 +157,54 @@ def create_app(settings: Settings | None = None, upstream_client: httpx.AsyncCli
                 )
 
         upstream = None
-        try:
-            upstream = await open_upstream(
-                request, settings.endpoint("chat/completions"), payload, headers
-            )
-            await check_upstream(upstream)
-            if stream:
-                content_type = upstream.headers.get("content-type", "").split(";")[0].strip()
-                if content_type != "text/event-stream":
-                    raise APIError(
-                        "Backend did not return an SSE stream.",
-                        code="invalid_upstream_response",
-                        status=502,
-                    )
-            else:
-                raw = await read_limited(upstream, settings.max_body_bytes)
+        if not stream:
+            try:
+                upstream = await open_upstream(
+                    request, settings.endpoint("chat/completions"), payload, headers
+                )
+                await check_upstream(upstream)
+                raw = await read_limited(upstream, settings.max_upstream_bytes)
                 assembler.feed(parse_json(raw), collected=True)
                 response = assembler.finish()
                 commit(response)
                 return JSONResponse(response, headers={"x-request-id": rid})
-        except BaseException:
-            if stream:
+            finally:
                 release()
                 if upstream is not None:
                     with anyio.CancelScope(shield=True):
                         await upstream.aclose()
-            raise
-        finally:
-            if not stream:
-                release()
-                if upstream is not None:
-                    with anyio.CancelScope(shield=True):
-                        await upstream.aclose()
+
+        async def upstream_chunks():
+            nonlocal upstream
+            upstream = await open_upstream(
+                request, settings.endpoint("chat/completions"), payload, headers
+            )
+            await check_upstream(upstream)
+            content_type = upstream.headers.get("content-type", "").split(";")[0].strip()
+            if content_type != "text/event-stream":
+                raise APIError(
+                    "Backend did not return an SSE stream.",
+                    code="invalid_upstream_response",
+                    status=502,
+                )
+            async for chunk in chat_events(upstream, settings.max_upstream_bytes):
+                yield chunk
 
         async def generate():
             try:
                 assembler.start()
                 for event in assembler.drain():
                     yield sse(event)
-                async for chunk in chat_events(upstream, settings.max_body_bytes):
-                    assembler.feed(chunk)
-                    for event in assembler.drain():
-                        yield sse(event)
+                async with aclosing(
+                    with_heartbeats(upstream_chunks(), settings.heartbeat_interval)
+                ) as chunks:
+                    async for chunk in chunks:
+                        if chunk is None:
+                            assembler.emit("response.in_progress", response=assembler.response())
+                        else:
+                            assembler.feed(chunk)
+                        for event in assembler.drain():
+                            yield sse(event)
                 response = assembler.finish()
                 commit(response)
                 for event in assembler.drain():
@@ -220,8 +228,9 @@ def create_app(settings: Settings | None = None, upstream_client: httpx.AsyncCli
                     yield sse(event)
             finally:
                 release()
-                with anyio.CancelScope(shield=True):
-                    await upstream.aclose()
+                if upstream is not None:
+                    with anyio.CancelScope(shield=True):
+                        await upstream.aclose()
 
         return StreamingResponse(
             generate(),
@@ -230,7 +239,6 @@ def create_app(settings: Settings | None = None, upstream_client: httpx.AsyncCli
         )
 
     async def stored_response(request):
-        authenticate(request)
         rid = request.path_params["response_id"]
         snapshot = cache.get(rid)
         if request.method == "DELETE":
@@ -239,7 +247,6 @@ def create_app(settings: Settings | None = None, upstream_client: httpx.AsyncCli
         return JSONResponse(snapshot.response)
 
     async def answer_now(request):
-        authenticate(request)
         if not settings.caps.answer_now:
             unsupported(
                 "answer_now requires a supporting backend (e.g. --profile basalt).", "answer_now"
@@ -248,7 +255,7 @@ def create_app(settings: Settings | None = None, upstream_client: httpx.AsyncCli
         if body.keys() - {"request_id", "response_id", "session_id"}:
             raise APIError("Expected request_id, response_id, or session_id.")
         rid = body.get("response_id", body.get("request_id"))
-        headers = upstream_headers()
+        headers = upstream_headers(request)
         if rid is not None:
             string(rid, "request_id", True)
             payload = {"request_id": aliases.get(rid, rid)}
@@ -261,7 +268,7 @@ def create_app(settings: Settings | None = None, upstream_client: httpx.AsyncCli
         response = await open_upstream(request, settings.endpoint("answer_now"), payload, headers)
         try:
             await check_upstream(response)
-            result = parse_json(await read_limited(response, settings.max_body_bytes))
+            result = parse_json(await read_limited(response, settings.max_upstream_bytes))
             if not isinstance(result, dict):
                 raise APIError(
                     "Invalid backend answer_now response.",
@@ -276,23 +283,23 @@ def create_app(settings: Settings | None = None, upstream_client: httpx.AsyncCli
             await response.aclose()
 
     async def models(request):
-        authenticate(request)
         response = await open_upstream(request, settings.endpoint("models"), method="GET")
         try:
             await check_upstream(response)
-            return JSONResponse(parse_json(await read_limited(response, settings.max_body_bytes)))
+            return JSONResponse(
+                parse_json(await read_limited(response, settings.max_upstream_bytes))
+            )
         finally:
             await response.aclose()
 
     async def props(request):
-        authenticate(request)
         caps = settings.caps
         native = {}
         if settings.profile == "basalt":
             response = await open_upstream(request, settings.root_endpoint("props"), method="GET")
             try:
                 await check_upstream(response)
-                native = parse_json(await read_limited(response, settings.max_body_bytes))
+                native = parse_json(await read_limited(response, settings.max_upstream_bytes))
                 if not isinstance(native, dict):
                     raise APIError(
                         "Invalid backend props response.",
@@ -370,6 +377,22 @@ def create_app(settings: Settings | None = None, upstream_client: httpx.AsyncCli
             Route("/v1/answer_now", answer_now, methods=["POST"]),
         ],
         lifespan=lifespan,
+        middleware=[
+            Middleware(
+                CORSMiddleware,
+                allow_origins=list(settings.cors_origins),
+                allow_methods=["GET", "HEAD", "POST", "DELETE", "OPTIONS"],
+                allow_headers=[
+                    "Authorization",
+                    "Content-Type",
+                    "Content-Encoding",
+                    "X-Client-Request-Id",
+                    *SESSION_HEADERS,
+                ],
+                expose_headers=["X-Request-Id", "Accept-Encoding"],
+            ),
+            Middleware(AccessControl, api_key=settings.api_key),
+        ],
         exception_handlers={APIError: api_error, httpx.HTTPError: transport_error},
     )
     app.state.cache = cache

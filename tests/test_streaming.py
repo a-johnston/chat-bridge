@@ -242,7 +242,9 @@ async def serve(app):
     sock.listen()
     port = sock.getsockname()[1]
     server = uvicorn.Server(
-        uvicorn.Config(app, lifespan="off", log_level="error", access_log=False)
+        uvicorn.Config(
+            app, lifespan="off", log_level="error", access_log=False, proxy_headers=False
+        )
     )
     task = asyncio.create_task(server.serve(sockets=[sock]))
     try:
@@ -314,9 +316,9 @@ async def test_openai_sdk_json_and_stream_parsing(bridge_factory):
 
     h = await bridge_factory(respond)
     async with sdk_httpx.AsyncClient(
-        transport=sdk_httpx.ASGITransport(app=h.app), base_url="http://bridge/v1"
+        transport=sdk_httpx.ASGITransport(app=h.app), base_url="http://127.0.0.1/v1"
     ) as http:
-        client = AsyncOpenAI(http_client=http, base_url="http://bridge/v1", api_key="unused")
+        client = AsyncOpenAI(http_client=http, base_url="http://127.0.0.1/v1", api_key="unused")
         first = await client.responses.create(model="local", input="x")
         assert first.output_text == "Hello"
         stream = await client.responses.create(

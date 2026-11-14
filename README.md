@@ -41,12 +41,48 @@ upstream authentication. Client Authorization headers are **not** forwarded. Als
 `CHAT_BRIDGE_UPSTREAM`, `CHAT_BRIDGE_PROFILE`, `CHAT_BRIDGE_MODEL`. Other settings are CLI flags;
 see `uv run chat-bridge --help`.
 
+### Funnel / browser frontend
+
+**Set a key before exposing the listener through any proxy, including a funnel to loopback.**
+A loopback bind is not an authentication boundary. For example:
+
+```sh
+export CHAT_BRIDGE_API_KEY="$(openssl rand -hex 32)"
+# Set CHAT_BRIDGE_UPSTREAM_API_KEY too if Basalt requires a separate key.
+uv run chat-bridge --upstream http://127.0.0.1:8080/v1 --profile basalt \
+  --cors-origin https://YOUR_FRONTEND_ORIGIN
+```
+
+Configure the frontend to send `Authorization: Bearer <CHAT_BRIDGE_API_KEY>` and point it at the
+funnel's `/v1` base URL. `--cors-origin` takes an exact origin (scheme/host/optional port, no path),
+can be repeated, and requires a configured key. It defaults to no cross-origin access; no wildcard
+origins or cookie credentials are enabled. Preflights allow Authorization, Content-Encoding,
+Content-Type, client-request and session headers; responses expose X-Request-Id and Accept-Encoding.
+Preflights do not need a token, but actual API calls do, including `/props`, `/health`, and SSE.
+Supply the token to a trusted frontend at runtime; do not embed it in public JavaScript, URLs, or logs.
+
+**Remote clients upload media inline by default** (`data:` URLs, optionally with gzip/zstd request
+compression). HTTP(S) media references in their input, tool results, or cached history are rejected
+before inference. This guard applies to every backend profile. If URL input is necessary, first
+configure the upstream's outbound URL/redirect policy (e.g. Basalt `--image-url-host HOST[:PORT]`),
+then explicitly enable `--allow-remote-media-urls`. That flag does not validate DNS or redirects and
+must not be used with an unrestricted URL-fetching backend. Basalt `--image-remote-only` is useful
+additional defense, especially if it has other local forwarders.
+
+Every upstream request carries a bridge-generated X-Forwarded-For header. Basalt consequently applies
+its **remote** source policy even to a directly local bridge client; enabling URLs at the bridge does
+not restore local privileges upstream. Inline data still works without a URL allowlist.
+
 ## What is implemented
 
 - `POST /v1/responses`: JSON or real incremental SSE (`stream:true`). Typed item/part lifecycle,
   text, refusal, raw reasoning and function argument delta events; monotonic sequence numbers;
   `response.completed`, `response.incomplete`, or `response.failed` terminal events. No Chat
   Completions `[DONE]` sentinel is exposed. Streamed and non-streamed replies use one assembler.
+  Typed `response.in_progress` heartbeats are sent every 15 seconds (`--heartbeat-interval`), even
+  while waiting for backend headers, a queue/model load/prompt read, or comment-only SSE. Pending
+  backend reads are not cancelled by heartbeat timers. The stream starts with `response.created`;
+  subsequent HTTP/SSE backend errors become `response.failed` with native diagnostics preserved.
 - `GET /v1/responses/{id}`, `DELETE /v1/responses/{id}` for cached responses.
 - `GET /v1/models`: upstream model-list proxy. `GET /props`: configured bridge capabilities;
   in the Basalt profile it also proxies native `/props`, preserving Basalt detection and filtering
@@ -54,7 +90,9 @@ see `uv run chat-bridge --help`.
 - `Content-Encoding: gzip` and `zstd` on JSON POST bodies, including concatenated members/frames.
   Both wire and decompressed bytes are capped (`--max-payload-mib`, default 64). Truncation and
   trailing junk are errors. One content coding per request; unknown codings get 415 and
-  `Accept-Encoding`. Responses are currently uncompressed.
+  `Accept-Encoding`. Responses are currently uncompressed. Upstream JSON responses/decoded SSE
+  streams have a **separate** cumulative limit (`--max-upstream-mib`, default 256), so increase it
+  deliberately for very long logprob-rich replies; the request limit does not cap reply size.
 - Function definitions, named/required/auto/none tool choice, parallel calls, results, and raw JSON
   argument strings. Calls retain their upstream `call_id` unless it collides with an older call
   in the chain; Responses item `id` is a **different** identifier. Missing or colliding call IDs
@@ -108,8 +146,11 @@ Responses content is mapped without fetching, decoding or flattening media:
 - Tool `function_call_output.output` accepts either a string or the same array of text/media parts
   when `tool_media` is enabled. It remains a `role:tool` message with the original `tool_call_id`.
 
-Only HTTP(S) and data URLs are accepted; local paths and `file:` URLs are refused. There is no Files
-API or `file_id` resolution. Audio and arbitrary unknown modalities are rejected rather than lost.
+Only HTTP(S) and data URLs are understood; local paths and `file:` URLs are refused. Remote,
+proxied and browser-origin clients must use inline data unless the operator explicitly enables
+URL input as described above. Direct native loopback clients may name HTTP(S) URLs, but Basalt
+still requires them to match its remote URL allowlist. There is no Files API or `file_id` resolution.
+Audio and arbitrary unknown modalities are rejected rather than lost.
 
 Example tool result:
 
@@ -147,7 +188,9 @@ This helps backend KV-slot affinity; the response cache itself contains **messag
 
 ## Cache semantics and concurrency
 
-Default: `--cache-policy replace --cache-entries 256 --cache-mib 256`.
+Default: `--cache-policy lru --cache-entries 256 --cache-mib 256`. LRU supports frontend regenerate,
+edit, and back-navigation from older responses; select `replace` only for linear clients that can
+recover by resending full input.
 
 - Each cached response owns a full, replayable chat snapshot. An in-flight request captures its
   predecessor before calling the backend; eviction cannot invalidate that captured snapshot.
@@ -165,9 +208,13 @@ Default: `--cache-policy replace --cache-entries 256 --cache-mib 256`.
   closes the upstream and does not commit it; a generation that finished before the disconnect
   was observed may already have committed. Non-streaming requests can finish after disconnect. `store:false` can read a
   stored predecessor but does not cache its own ID. Incomplete generations with a valid finish
-  reason are stored; interrupted/broken streams are not. A single oversized snapshot fails with
-  413 without deleting its parent. The cache is volatile: misses return an actionable 404, never
-  silently start a new conversation.
+  reason are stored; interrupted/broken streams are not. Known oversized input history is rejected
+  with 413 **before** inference. The final snapshot is checked again because output size cannot be
+  predicted: output/logprobs can still overflow the cache after text has streamed, in which case the
+  terminal event is `response.failed` with `cache_entry_too_large` and the parent is retained. The
+  bridge does not silently discard requested storage or return a successful but unusable stored ID.
+  Increase `--cache-mib` or explicitly use `store:false` when needed. The cache is volatile: misses
+  return an actionable 404, never silently start a new conversation.
 - As in Responses, `instructions` are **not inherited** through `previous_response_id`. They are
   prepended for this invocation only. Explicit system/developer messages in `input` *are* history.
   Tools and sampling options also need to be supplied on each invocation. Changing models within
@@ -186,14 +233,29 @@ extensions are losslessly replayed with cached IDs; stateless replay of nonstand
 extensions may require explicit assistant `reasoning_content` or backend-specific client handling.
 A backend may itself discard old reasoning unless its preserve-thinking option is enabled.
 
-Keep this on loopback for trusted local clients. Binding another address requires
-`CHAT_BRIDGE_API_KEY`; that key protects a **single shared cache**, not isolated tenants. There
-is no CORS policy enabling browser access, but also no DNS-rebinding/Host allowlist yet: use a key
-even on loopback if an untrusted browser can reach the service. Do not proxy untrusted Internet
-traffic to it. Media URL fetching is delegated to the upstream, which sees the bridge as a local
-client; configure upstream outbound-network restrictions. Rejecting local filenames alone does
-not prevent SSRF through HTTP URLs, redirects, or DNS. Backend credentials and prompts are not logged
-by bridge application code. No arbitrary upstream URLs can be selected by individual requests.
+Without `CHAT_BRIDGE_API_KEY`, only a provably direct native loopback request is accepted: the socket
+peer and sole Host must be loopback, with no forwarding metadata, Origin, or non-`none` Sec-Fetch-Site.
+Unknown peers/Hosts and proxy headers (including empty values and underscore variants) fail closed.
+An arbitrary Bearer header cannot grant access if the operator has not configured a key. With a key,
+all HTTP routes require it. CORS preflights are the only unauthenticated cross-origin operation and
+cannot invoke inference. Authentication failures and ordinary API errors carry configured CORS
+headers. The CLI disables Uvicorn's automatic proxy-header trust; client forwarding claims never
+make a request local. Upstream forwarding headers are generated from the observed socket peer, not
+copied from a client-supplied chain.
+
+A proxy that strips **all** forwarding/browser metadata and rewrites Host to localhost is
+indistinguishable from a local native client. Always configure a key for tunnels/funnels/proxies,
+not just for non-loopback binds; preserve proxy metadata as defense in depth. This key protects a
+**single shared cache**, not isolated tenants. There is no rate/admission limiting or per-user cache
+isolation; use the funnel's TLS/access controls and an appropriate rate-limiting proxy for exposed
+deployments. Keep the upstream private and configure its outbound-network policy. Rejecting local
+filenames or checking a hostname alone does not prevent SSRF through redirects or DNS changes.
+Backend credentials and prompts are not logged by bridge application code. Individual requests
+cannot select arbitrary upstream API endpoints.
+
+Reasoning token counts require the backend to report `completion_tokens_details.reasoning_tokens`;
+there is no tokenizer-based estimation here. `prompt_cache_key` and encrypted reasoning includes
+remain unsupported; do not route pi through the bridge expecting hosted Responses parity yet.
 
 ## Future compaction
 

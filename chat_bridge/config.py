@@ -1,4 +1,6 @@
+import math
 from dataclasses import dataclass
+from urllib.parse import urlsplit
 
 
 @dataclass(frozen=True)
@@ -25,19 +27,63 @@ class Settings:
     model: str | None = None
     profile: str = "generic"
     capabilities: Capabilities | None = None
-    cache_policy: str = "replace"
+    cache_policy: str = "lru"
     cache_entries: int = 256
     cache_bytes: int = 256 * 1024 * 1024
     max_body_bytes: int = 64 * 1024 * 1024
+    max_upstream_bytes: int = 256 * 1024 * 1024
     timeout: float = 600.0
+    heartbeat_interval: float = 15.0
+    cors_origins: tuple[str, ...] = ()
+    allow_remote_media_urls: bool = False
 
     def __post_init__(self):
         if self.profile not in PROFILES:
             raise ValueError(f"unknown profile: {self.profile}")
         if self.cache_policy not in ("lru", "replace"):
             raise ValueError("cache_policy must be lru or replace")
-        if min(self.cache_entries, self.cache_bytes, self.max_body_bytes, self.timeout) <= 0:
-            raise ValueError("cache limits, payload limit and timeout must be positive")
+        limits = (
+            self.cache_entries,
+            self.cache_bytes,
+            self.max_body_bytes,
+            self.max_upstream_bytes,
+            self.timeout,
+            self.heartbeat_interval,
+        )
+        if any(not math.isfinite(value) or value <= 0 for value in limits):
+            raise ValueError(
+                "cache limits, byte limits, timeout and heartbeat interval "
+                "must be finite and positive"
+            )
+        for name in ("api_key", "upstream_api_key"):
+            key = getattr(self, name)
+            if key is not None:
+                if not isinstance(key, str) or not key.strip():
+                    raise ValueError(f"{name} must be nonempty when configured")
+                object.__setattr__(self, name, key.strip())
+        if self.cors_origins and not self.api_key:
+            raise ValueError("cors_origins requires api_key (CHAT_BRIDGE_API_KEY)")
+        origins = []
+        for origin in self.cors_origins:
+            try:
+                parsed = urlsplit(origin)
+                _ = parsed.port
+                valid = (
+                    parsed.scheme in ("http", "https")
+                    and parsed.hostname
+                    and parsed.username is None
+                    and parsed.path in ("", "/")
+                    and not parsed.query
+                    and not parsed.fragment
+                    and "*" not in origin
+                    and not any(c.isspace() for c in origin)
+                )
+            except ValueError:
+                valid = False
+            if not valid:
+                raise ValueError(f"cors origin must be an exact HTTP(S) origin: {origin!r}")
+            origins.append(origin.rstrip("/"))
+        object.__setattr__(self, "cors_origins", tuple(dict.fromkeys(origins)))
 
     @property
     def caps(self):

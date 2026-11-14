@@ -21,8 +21,9 @@ def main():
             "  CHAT_BRIDGE_UPSTREAM          Default for --upstream.\n"
             "  CHAT_BRIDGE_PROFILE           Default for --profile.\n"
             "  CHAT_BRIDGE_MODEL             Default for --model; unset means no fallback.\n"
-            "  CHAT_BRIDGE_API_KEY           Bridge bearer token; unset disables authentication.\n"
-            "                                Required for non-loopback listen addresses.\n"
+            "  CHAT_BRIDGE_API_KEY           Bridge bearer token. When unset, only direct local\n"
+            "                                non-browser requests are allowed (no proxy headers).\n"
+            "                                Required for CORS and non-loopback listen addresses.\n"
             "  CHAT_BRIDGE_UPSTREAM_API_KEY  Upstream bearer token; unset sends no Authorization.\n"
             "\n"
             "Option defaults above reflect the current environment. CLI options override them.\n"
@@ -58,7 +59,7 @@ def main():
     parser.add_argument(
         "--cache-policy",
         choices=["lru", "replace"],
-        default="replace",
+        default="lru",
         help="replace removes only the named predecessor after a stored successor commits; "
         "lru retains predecessors for branching/retries. Both evict LRU entries at capacity",
     )
@@ -78,8 +79,13 @@ def main():
         "--max-payload-mib",
         type=int,
         default=64,
-        help="Size limit in MiB, applied separately to request wire bytes and decompressed bytes; "
-        "also caps each upstream response or entire stream",
+        help="Request size limit in MiB, applied separately to wire bytes and decompressed bytes",
+    )
+    parser.add_argument(
+        "--max-upstream-mib",
+        type=int,
+        default=256,
+        help="Separate size limit in MiB for a backend JSON response or entire decoded SSE stream",
     )
     parser.add_argument(
         "--timeout",
@@ -87,6 +93,28 @@ def main():
         default=600,
         help="Upstream HTTP timeout in seconds per connect/read/write/pool operation, "
         "not a total generation deadline",
+    )
+    parser.add_argument(
+        "--heartbeat-interval",
+        type=float,
+        default=15,
+        help="Seconds between typed response.in_progress SSE keep-alives, even while waiting "
+        "for upstream headers or comment-only heartbeats",
+    )
+    parser.add_argument(
+        "--cors-origin",
+        action="append",
+        default=[],
+        metavar="ORIGIN",
+        help="Exact browser origin allowed by CORS (e.g. https://chat.example.com); repeatable. "
+        "Empty list disables cross-origin access. Requires CHAT_BRIDGE_API_KEY; no wildcard",
+    )
+    parser.add_argument(
+        "--allow-remote-media-urls",
+        action="store_true",
+        help="Allow HTTP(S) media URLs from remote/browser/proxy clients instead of requiring "
+        "inline data: uploads. Only enable with upstream URL/redirect restrictions. The bridge "
+        "always marks upstream requests as proxied, even with this opt-in",
     )
     parser.add_argument(
         "--media",
@@ -117,11 +145,16 @@ def main():
             cache_entries=args.cache_entries,
             cache_bytes=args.cache_mib * 1024 * 1024,
             max_body_bytes=args.max_payload_mib * 1024 * 1024,
+            max_upstream_bytes=args.max_upstream_mib * 1024 * 1024,
             timeout=args.timeout,
+            heartbeat_interval=args.heartbeat_interval,
+            cors_origins=tuple(args.cors_origin),
+            allow_remote_media_urls=args.allow_remote_media_urls,
         )
     except ValueError as error:
         parser.error(str(error))
-    uvicorn.run(create_app(settings), host=args.host, port=args.port)
+    # Classify the actual socket peer ourselves; forwarded values can never grant local trust.
+    uvicorn.run(create_app(settings), host=args.host, port=args.port, proxy_headers=False)
 
 
 if __name__ == "__main__":

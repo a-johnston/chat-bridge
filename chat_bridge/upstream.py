@@ -1,4 +1,8 @@
+import asyncio
 import json
+import time
+
+import anyio
 
 from .errors import APIError
 
@@ -26,6 +30,38 @@ async def read_limited(response, limit):
                 status=502,
             )
     return bytes(body)
+
+
+async def with_heartbeats(source, interval):
+    """Yield None on a wall-clock interval without cancelling a pending upstream read.
+
+    One pending anext and the caller's backpressure bound buffering. This also covers the
+    time spent waiting for upstream headers, not just idle periods between SSE records.
+    """
+    iterator = aiter(source)
+    pending = None
+    deadline = time.monotonic() + interval
+    try:
+        while True:
+            if pending is None:
+                pending = asyncio.create_task(anext(iterator))
+            done, _ = await asyncio.wait({pending}, timeout=max(0, deadline - time.monotonic()))
+            if time.monotonic() >= deadline:
+                deadline = time.monotonic() + interval
+                yield None
+            if done:
+                current, pending = pending, None
+                try:
+                    value = current.result()
+                except StopAsyncIteration:
+                    return
+                yield value
+    finally:
+        with anyio.CancelScope(shield=True):
+            if pending is not None:
+                pending.cancel()
+                await asyncio.gather(pending, return_exceptions=True)
+            await iterator.aclose()
 
 
 async def chat_events(response, limit):

@@ -4,7 +4,7 @@ import copy
 import time
 import uuid
 
-from .errors import APIError
+from .errors import APIError, upstream_error
 from .translate import arguments
 
 
@@ -313,12 +313,10 @@ class Assembler:
             state["sent"] = len(state["arguments"])
 
     def feed(self, chunk, collected=False):
-        if not isinstance(chunk, dict) or chunk.get("error"):
-            raise APIError(
-                "Backend returned an error or invalid chat completion.",
-                code="upstream_error",
-                status=502,
-            )
+        if not isinstance(chunk, dict):
+            self.invalid("expected a chat completion object")
+        if chunk.get("error") is not None:
+            raise upstream_error(chunk["error"])
         self.upstream_id = chunk.get("id", self.upstream_id)
         if chunk.get("usage") is not None:
             usage = chunk["usage"]

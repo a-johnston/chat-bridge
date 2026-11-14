@@ -45,10 +45,17 @@ def test_help_describes_all_options_and_defaults(cli_help):
         "--model": ("Optional fallback model ID", "None"),
         "--host": ("Listen address", "127.0.0.1"),
         "--port": ("Listen TCP port", "8090"),
-        "--cache-policy": ("stored successor commits", "replace"),
+        "--cache-policy": ("stored successor commits", "lru"),
         "--cache-entries": ("Maximum number of stored response snapshots", "256"),
         "--cache-mib": ("MiB of serialized snapshots", "256"),
-        "--max-payload-mib": ("request wire bytes and decompressed bytes", "64"),
+        "--max-payload-mib": ("wire bytes and decompressed bytes", "64"),
+        "--max-upstream-mib": ("entire decoded SSE stream", "256"),
+        "--heartbeat-interval": ("typed response.in_progress SSE keep-alives", "15"),
+        "--cors-origin": ("Exact browser origin", "[]"),
+        "--allow-remote-media-urls": (
+            "Only enable with upstream URL/redirect restrictions",
+            "False",
+        ),
         "--timeout": ("not a total generation deadline", "600"),
         "--media": ("None keeps profile defaults", "None"),
     }
@@ -76,3 +83,66 @@ def test_help_uses_environment_defaults_without_exposing_keys(cli_help):
     assert "(default: local-model)" in sections["--model"]
     assert "CHAT_BRIDGE_API_KEY" in output and "CHAT_BRIDGE_UPSTREAM_API_KEY" in output
     assert "secret-bridge-token" not in output and "secret-upstream-token" not in output
+
+
+def test_cli_wires_exposure_controls_and_disables_proxy_trust(cli_help, monkeypatch):
+    captured = {}
+    app = object()
+
+    def create(settings):
+        captured["settings"] = settings
+        return app
+
+    def run(actual_app, **kwargs):
+        assert actual_app is app
+        captured["uvicorn"] = kwargs
+
+    monkeypatch.setenv("CHAT_BRIDGE_API_KEY", "key")
+    monkeypatch.setattr("chat_bridge.__main__.create_app", create)
+    monkeypatch.setattr("chat_bridge.__main__.uvicorn.run", run)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "chat-bridge",
+            "--profile",
+            "basalt",
+            "--cors-origin",
+            "https://a.example",
+            "--cors-origin",
+            "https://b.example",
+            "--heartbeat-interval",
+            "10",
+            "--max-upstream-mib",
+            "1024",
+            "--max-payload-mib",
+            "32",
+            "--allow-remote-media-urls",
+        ],
+    )
+    main()
+    settings = captured["settings"]
+    assert settings.api_key == "key" and settings.cache_policy == "lru"
+    assert settings.cors_origins == ("https://a.example", "https://b.example")
+    assert settings.allow_remote_media_urls and settings.heartbeat_interval == 10
+    assert settings.max_upstream_bytes == 1024 * 1024 * 1024
+    assert settings.max_body_bytes == 32 * 1024 * 1024
+    assert captured["uvicorn"]["proxy_headers"] is False
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        ["--host", "0.0.0.0"],
+        ["--cors-origin", "https://a.example"],
+        ["--heartbeat-interval", "0"],
+        ["--heartbeat-interval", "nan"],
+        ["--heartbeat-interval", "inf"],
+        ["--max-upstream-mib", "0"],
+    ],
+)
+def test_cli_rejects_unsafe_or_invalid_settings(cli_help, monkeypatch, options):
+    monkeypatch.setattr(sys, "argv", ["chat-bridge", *options])
+    with pytest.raises(SystemExit) as exit_info:
+        main()
+    assert exit_info.value.code == 2
