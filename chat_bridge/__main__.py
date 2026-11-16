@@ -5,7 +5,7 @@ from dataclasses import replace
 import uvicorn
 
 from .app import create_app
-from .config import PROFILES, Settings
+from .config import PROFILES, Settings, default_upstream
 
 
 class HelpFormatter(argparse.ArgumentDefaultsHelpFormatter, argparse.RawDescriptionHelpFormatter):
@@ -13,6 +13,9 @@ class HelpFormatter(argparse.ArgumentDefaultsHelpFormatter, argparse.RawDescript
 
 
 def main():
+    defaults_parser = argparse.ArgumentParser(add_help=False)
+    defaults_parser.add_argument("--profile", default=os.getenv("CHAT_BRIDGE_PROFILE", "generic"))
+    defaults, _ = defaults_parser.parse_known_args()
     parser = argparse.ArgumentParser(
         description="Stateful Responses API → local Chat Completions",
         formatter_class=HelpFormatter,
@@ -32,8 +35,9 @@ def main():
     )
     parser.add_argument(
         "--upstream",
-        default=os.getenv("CHAT_BRIDGE_UPSTREAM", "http://127.0.0.1:8080/v1"),
-        help="Upstream Chat Completions base URL, normally including /v1; not the full endpoint",
+        default=os.getenv("CHAT_BRIDGE_UPSTREAM", default_upstream(defaults.profile)),
+        help="Upstream Chat Completions base URL, normally including /v1; not the full endpoint. "
+        "Defaults to port 8080, or 8091 for basalt",
     )
     parser.add_argument(
         "--profile",

@@ -70,6 +70,39 @@ def test_help_describes_all_options_and_defaults(cli_help):
     assert "Run one worker" in output
 
 
+def test_help_uses_profile_upstream_default(cli_help):
+    _, sections = cli_help(CHAT_BRIDGE_PROFILE="basalt")
+    assert "(default: http://127.0.0.1:8091/v1)" in sections["--upstream"]
+
+
+@pytest.mark.parametrize(
+    "options,env,expected",
+    [
+        ([], {}, "http://127.0.0.1:8080/v1"),
+        (["--profile", "basalt"], {}, "http://127.0.0.1:8091/v1"),
+        ([], {"CHAT_BRIDGE_PROFILE": "basalt"}, "http://127.0.0.1:8091/v1"),
+        (["--profile", "generic"], {"CHAT_BRIDGE_PROFILE": "basalt"}, "http://127.0.0.1:8080/v1"),
+        (["--profile", "basalt"], {"CHAT_BRIDGE_UPSTREAM": "http://env/v1"}, "http://env/v1"),
+        (
+            ["--profile", "basalt", "--upstream", "http://cli/v1"],
+            {"CHAT_BRIDGE_UPSTREAM": "http://env/v1"},
+            "http://cli/v1",
+        ),
+    ],
+)
+def test_cli_upstream_precedence(cli_help, monkeypatch, options, env, expected):
+    captured = []
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setattr(
+        "chat_bridge.__main__.create_app", lambda settings: captured.append(settings)
+    )
+    monkeypatch.setattr("chat_bridge.__main__.uvicorn.run", lambda *a, **kw: None)
+    monkeypatch.setattr(sys, "argv", ["chat-bridge", *options])
+    main()
+    assert captured[0].upstream_url == expected
+
+
 def test_help_uses_environment_defaults_without_exposing_keys(cli_help):
     output, sections = cli_help(
         CHAT_BRIDGE_UPSTREAM="http://localhost:1234/v1",
@@ -122,6 +155,7 @@ def test_cli_wires_exposure_controls_and_disables_proxy_trust(cli_help, monkeypa
     )
     main()
     settings = captured["settings"]
+    assert settings.upstream_url == "http://127.0.0.1:8091/v1"
     assert settings.api_key == "key" and settings.cache_policy == "lru"
     assert settings.cors_origins == ("https://a.example", "https://b.example")
     assert settings.allow_remote_media_urls and settings.heartbeat_interval == 10

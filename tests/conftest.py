@@ -44,8 +44,11 @@ async def bridge_factory():
 
         async def factory(responder=None, **settings):
             captured = []
+            starting = True
 
             async def handle(request):
+                if starting:
+                    return httpx.Response(200, json={"data": []})
                 payload = json.loads(request.content) if request.content else None
                 captured.append((request, payload))
                 result = responder(request, payload) if responder else completion()
@@ -66,6 +69,7 @@ async def bridge_factory():
                 Settings(upstream_url="http://backend/v1", model="local", **settings), upstream
             )
             await stack.enter_async_context(app.router.lifespan_context(app))
+            starting = False
             client = await stack.enter_async_context(
                 httpx.AsyncClient(
                     transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1"

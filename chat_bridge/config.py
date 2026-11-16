@@ -19,9 +19,14 @@ PROFILES = {
 }
 
 
+def default_upstream(profile: str) -> str:
+    port = 8091 if profile == "basalt" else 8080
+    return f"http://127.0.0.1:{port}/v1"
+
+
 @dataclass(frozen=True)
 class Settings:
-    upstream_url: str = "http://127.0.0.1:8080/v1"
+    upstream_url: str | None = None
     upstream_api_key: str | None = None
     api_key: str | None = None
     model: str | None = None
@@ -40,6 +45,8 @@ class Settings:
     def __post_init__(self):
         if self.profile not in PROFILES:
             raise ValueError(f"unknown profile: {self.profile}")
+        if self.upstream_url is None:
+            object.__setattr__(self, "upstream_url", default_upstream(self.profile))
         if self.cache_policy not in ("lru", "replace"):
             raise ValueError("cache_policy must be lru or replace")
         limits = (

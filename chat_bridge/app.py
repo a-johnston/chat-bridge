@@ -1,6 +1,7 @@
 import asyncio
 import copy
 import json
+import logging
 from contextlib import aclosing, asynccontextmanager
 
 import anyio
@@ -21,6 +22,8 @@ from .output import Assembler, new_id
 from .security import AccessControl, validate_media_urls
 from .translate import input_messages, request_options, string, validate_tool_history
 from .upstream import chat_events, parse_json, read_limited, wait_for_headers, with_heartbeats
+
+logger = logging.getLogger("uvicorn.error")
 
 SESSION_HEADERS = (
     "x-llm-flow-id",
@@ -46,14 +49,47 @@ def create_app(settings: Settings | None = None, upstream_client: httpx.AsyncCli
     # Client-chosen IDs are live aliases; the upstream always receives our response ID.
     aliases = {}
 
+    async def check_upstream_reachability(client):
+        headers = {"x-forwarded-for": "unknown"}
+        if settings.upstream_api_key:
+            headers["authorization"] = "Bearer " + settings.upstream_api_key
+        # Read headers only: a slow or oversized model list must not delay startup.
+        try:
+            with anyio.fail_after(5):
+                async with client.stream(
+                    "GET",
+                    settings.endpoint("models"),
+                    headers=headers,
+                    timeout=min(settings.timeout, 5),
+                    follow_redirects=False,
+                ) as response:
+                    status = response.status_code
+            if 200 <= status < 300:
+                logger.info("Upstream reachable: GET /v1/models returned HTTP %s.", status)
+            else:
+                logger.warning(
+                    "Upstream reachable, but startup check GET /v1/models returned HTTP %s; "
+                    "check upstream configuration/authentication. Continuing startup.",
+                    status,
+                )
+        except (httpx.HTTPError, TimeoutError) as exc:
+            # Do not log exception text or URLs: they can contain credentials.
+            logger.warning(
+                "Cannot reach upstream: startup check GET /v1/models failed (%s). "
+                "Continuing startup; requests will retry the upstream.",
+                type(exc).__name__,
+            )
+
     @asynccontextmanager
     async def lifespan(app):
         if upstream_client is not None:
             app.state.client = upstream_client
+            await check_upstream_reachability(upstream_client)
             yield
         else:
             async with httpx.AsyncClient(timeout=settings.timeout, trust_env=False) as client:
                 app.state.client = client
+                await check_upstream_reachability(client)
                 yield
 
     def upstream_headers(request):
@@ -99,6 +135,55 @@ def create_app(settings: Settings | None = None, upstream_client: httpx.AsyncCli
         if "retry-after" in response.headers:
             error.headers["retry-after"] = response.headers["retry-after"]
         raise error
+
+    async def chat_completions(request: Request):
+        # No Responses translation, model fallback, aliases, or cache access.
+        payload = await json_body(request, settings.max_body_bytes)
+        if request.state.remote_reason and not settings.allow_remote_media_urls:
+            messages = payload.get("messages", [])
+            if not isinstance(messages, list) or any(not isinstance(m, dict) for m in messages):
+                raise APIError("messages must be an array of objects.", "messages")
+            for message in messages:
+                content = message.get("content")
+                if isinstance(content, list) and any(not isinstance(p, dict) for p in content):
+                    raise APIError("Message content parts must be objects.", "messages")
+            validate_media_urls(messages)
+        headers = upstream_headers(request)
+        for name in (*SESSION_HEADERS, "x-client-request-id"):
+            if name in request.headers:
+                headers[name] = request.headers[name]
+        body = await anyio.to_thread.run_sync(json_bytes, payload)
+        upstream = await open_upstream(
+            request, settings.endpoint("chat/completions"), headers=headers, content=body
+        )
+        # httpx decodes content encodings; do not forward stale length/encoding headers.
+        response_headers = {
+            name: upstream.headers[name]
+            for name in ("content-type", "x-request-id", "retry-after")
+            if name in upstream.headers
+        }
+        if upstream.headers.get("content-type", "").split(";")[0].strip() != "text/event-stream":
+            try:
+                data = await read_limited(upstream, settings.max_upstream_bytes)
+                return Response(data, status_code=upstream.status_code, headers=response_headers)
+            finally:
+                await upstream.aclose()
+
+        async def chunks():
+            try:
+                size = 0
+                async for chunk in upstream.aiter_bytes():
+                    size += len(chunk)
+                    if size > settings.max_upstream_bytes:
+                        raise APIError("Backend stream exceeds the byte limit.", status=502)
+                    yield chunk
+            finally:
+                with anyio.CancelScope(shield=True):
+                    await upstream.aclose()
+
+        return StreamingResponse(
+            chunks(), status_code=upstream.status_code, headers=response_headers
+        )
 
     async def responses(request: Request):
         req = await json_body(request, settings.max_body_bytes)
@@ -321,6 +406,21 @@ def create_app(settings: Settings | None = None, upstream_client: httpx.AsyncCli
         finally:
             await response.aclose()
 
+    async def status(request):
+        url = httpx.URL(settings.endpoint("status")).copy_with(query=request.scope["query_string"])
+        response = await open_upstream(request, url, method="GET")
+        try:
+            # Preserve backend readiness/error statuses and native payloads without translation.
+            data = await read_limited(response, settings.max_upstream_bytes)
+            headers = {
+                name: response.headers[name]
+                for name in ("content-type", "retry-after", "x-request-id", "cache-control")
+                if name in response.headers
+            }
+            return Response(data, status_code=response.status_code, headers=headers)
+        finally:
+            await response.aclose()
+
     async def models(request):
         response = await open_upstream(request, settings.endpoint("models"), method="GET")
         try:
@@ -411,6 +511,9 @@ def create_app(settings: Settings | None = None, upstream_client: httpx.AsyncCli
             Route("/health", health),
             Route("/props", props),
             Route("/v1/models", models),
+            Route("/v1/status", status),
+            Route("/v1/chat/completions", chat_completions, methods=["POST"]),
+            Route("/v1/chat/completion", chat_completions, methods=["POST"]),
             Route("/v1/responses", responses, methods=["POST"]),
             Route("/v1/responses/{response_id}", stored_response, methods=["GET", "DELETE"]),
             Route("/v1/answer_now", answer_now, methods=["POST"]),

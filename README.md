@@ -8,13 +8,21 @@ not run tools or require a model SDK, database, tokenizer, or GPU.
 
 ```sh
 uv sync
-uv run chat-bridge --upstream http://127.0.0.1:8080/v1 --profile basalt --model YOUR_MODEL
+uv run chat-bridge --profile basalt --model YOUR_MODEL
 # Other backends:
 uv run chat-bridge --upstream http://127.0.0.1:8000/v1 --profile ninfer
 ```
 
 The bridge listens on `127.0.0.1:8090`. `model` can be supplied per request or with `--model`.
+The upstream defaults to `http://127.0.0.1:8080/v1`, or `http://127.0.0.1:8091/v1`
+with `--profile basalt` (also via `CHAT_BRIDGE_PROFILE`). An explicit `--upstream` or
+`CHAT_BRIDGE_UPSTREAM` overrides the profile default; CLI takes precedence over the environment.
 The upstream URL must be the Chat Completions **base URL**, normally ending in `/v1`.
+On startup, the bridge checks the upstream's `/models` endpoint under that base URL and logs
+whether it is reachable. Non-success HTTP statuses are reported separately from connection
+failures. The check uses upstream authentication, waits at most five seconds, and does not
+prevent startup if the upstream is unavailable. It checks connectivity, not inference readiness.
+
 Python 3.11+; Python 3.14+ uses built-in zstd, older versions use `backports.zstd`.
 
 ```sh
@@ -81,6 +89,14 @@ not restore local privileges upstream. Inline data still works without a URL all
 
 ## What is implemented
 
+- `POST /v1/chat/completions` (also `/v1/chat/completion`): stateless Chat Completions
+  pass-through to upstream `/v1/chat/completions`. JSON fields are forwarded without Responses
+  translation, model fallback, history reconstruction, or cache access. Native response bodies,
+  HTTP statuses, SSE chunks (including `[DONE]`), request IDs, and retry headers are preserved.
+  Session/client-request headers are forwarded; authentication, request/response byte limits,
+  decompression, and the remote-media URL guard still apply. No bridge SSE events or heartbeats
+  are injected.
+
 - `POST /v1/responses`: JSON or real incremental SSE (`stream:true`). Typed item/part lifecycle,
   text, refusal, raw reasoning and function argument delta events; monotonic sequence numbers;
   `response.completed`, `response.incomplete`, or `response.failed` terminal events. No Chat
@@ -95,6 +111,9 @@ not restore local privileges upstream. Inline data still works without a URL all
   `response.failed` inside HTTP 200. A disconnect during the initial grace period cancels the
   pending backend request rather than leaving it running.
 - `GET /v1/responses/{id}`, `DELETE /v1/responses/{id}` for cached responses.
+- `GET /v1/status`: upstream status pass-through, preserving query parameters, native response
+  bodies, HTTP statuses, and retry headers. Uses bridge/upstream authentication and upstream
+  response size limits; no cache access. Unlike `/health`, this reports the upstream's status.
 - `GET /v1/models`: upstream model-list proxy. `GET /props`: configured bridge capabilities;
   in the Basalt profile it also proxies native `/props`, preserving Basalt detection and filtering
   advertised extras to the ones the bridge can forward. `GET /health`: liveness only.
