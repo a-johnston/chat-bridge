@@ -30,8 +30,9 @@ async def test_startup_reports_upstream_without_preventing_startup(caplog, resul
             raise result
         return httpx.Response(result)
 
+    # A base path can carry a tenant token: the log names <upstream>/models, never the path.
     settings = Settings(
-        upstream_url="http://backend/v1",
+        upstream_url="http://backend/secret-tenant/v1",
         upstream_api_key="private-token",
     )
     async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
@@ -42,10 +43,11 @@ async def test_startup_reports_upstream_without_preventing_startup(caplog, resul
         assert not client.is_closed
     assert len(requests) == 1
     request = requests[0]
-    assert request.method == "GET" and request.url.path == "/v1/models"
+    assert request.method == "GET" and request.url.path == "/secret-tenant/v1/models"
     assert request.headers["authorization"] == "Bearer private-token"
     assert request.headers["x-forwarded-for"] == "unknown"
     assert all(value <= 5 for value in request.extensions["timeout"].values())
     assert message in caplog.text
+    assert "GET <upstream>/models" in caplog.text and "/v1/models" not in caplog.text
     assert caplog.records[-1].levelno == level
     assert "secret" not in caplog.text and "private-token" not in caplog.text

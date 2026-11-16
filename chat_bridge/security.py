@@ -125,12 +125,12 @@ def validate_media_urls(messages):
         for part in message["content"]:
             kind = part.get("type")
             value = None
-            if kind in ("image_url", "video_url"):
+            # Raw Chat Completions input reaches this check unvalidated: tolerate any shape,
+            # and treat a bare string where an object belongs as a possible URL (fail closed).
+            if kind in ("image_url", "video_url", "file"):
                 value = part.get(kind)
                 if isinstance(value, dict):
-                    value = value.get("url")
-            elif kind == "file":
-                value = (part.get("file") or {}).get("file_url")
+                    value = value.get("file_url" if kind == "file" else "url")
             if isinstance(value, str) and value[:5].lower() != "data:":
                 raise APIError(
                     "Remote media URLs are disabled. Upload data: URLs instead, or have the "

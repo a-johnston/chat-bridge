@@ -64,18 +64,22 @@ def create_app(settings: Settings | None = None, upstream_client: httpx.AsyncCli
                     follow_redirects=False,
                 ) as response:
                     status = response.status_code
+            # Name the endpoint relative to the configured base URL. Do not log the URL or
+            # its path, or exception text: these can contain credentials or tenant tokens.
             if 200 <= status < 300:
-                logger.info("Upstream reachable: GET /v1/models returned HTTP %s.", status)
+                logger.info(
+                    "Upstream reachable: startup check GET <upstream>/models returned HTTP %s.",
+                    status,
+                )
             else:
                 logger.warning(
-                    "Upstream reachable, but startup check GET /v1/models returned HTTP %s; "
-                    "check upstream configuration/authentication. Continuing startup.",
+                    "Upstream reachable, but startup check GET <upstream>/models returned "
+                    "HTTP %s; check upstream configuration/authentication. Continuing startup.",
                     status,
                 )
         except (httpx.HTTPError, TimeoutError) as exc:
-            # Do not log exception text or URLs: they can contain credentials.
             logger.warning(
-                "Cannot reach upstream: startup check GET /v1/models failed (%s). "
+                "Cannot reach upstream: startup check GET <upstream>/models failed (%s). "
                 "Continuing startup; requests will retry the upstream.",
                 type(exc).__name__,
             )
@@ -168,6 +172,8 @@ def create_app(settings: Settings | None = None, upstream_client: httpx.AsyncCli
                 return Response(data, status_code=upstream.status_code, headers=response_headers)
             finally:
                 await upstream.aclose()
+        # As for Responses SSE: keep caches and reverse proxies (e.g. nginx) from buffering.
+        response_headers.update({"cache-control": "no-cache", "x-accel-buffering": "no"})
 
         async def chunks():
             try:

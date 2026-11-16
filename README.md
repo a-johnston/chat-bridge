@@ -95,7 +95,8 @@ not restore local privileges upstream. Inline data still works without a URL all
   HTTP statuses, SSE chunks (including `[DONE]`), request IDs, and retry headers are preserved.
   Session/client-request headers are forwarded; authentication, request/response byte limits,
   decompression, and the remote-media URL guard still apply. No bridge SSE events or heartbeats
-  are injected.
+  are injected; SSE responses add `cache-control: no-cache` and `x-accel-buffering: no` so
+  reverse proxies do not buffer the stream.
 
 - `POST /v1/responses`: JSON or real incremental SSE (`stream:true`). Typed item/part lifecycle,
   text, refusal, raw reasoning and function argument delta events; monotonic sequence numbers;
