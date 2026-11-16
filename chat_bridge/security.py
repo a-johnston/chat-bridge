@@ -80,8 +80,9 @@ def remote_reason(request):
 
 
 class AccessControl:
-    def __init__(self, app, api_key):
+    def __init__(self, app, api_key, allow_unauthenticated=False):
         self.app, self.api_key = app, api_key
+        self.allow_unauthenticated = allow_unauthenticated
 
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http":
@@ -89,6 +90,7 @@ class AccessControl:
             return
         request = Request(scope)
         reason = remote_reason(request)
+        # Always recorded: the remote media URL guard applies even when access is open.
         scope.setdefault("state", {})["remote_reason"] = reason
         error = None
         if self.api_key:
@@ -97,10 +99,12 @@ class AccessControl:
                 given[0].encode(), ("Bearer " + self.api_key).encode()
             ):
                 error = APIError("Invalid bridge API key.", code="invalid_api_key", status=401)
-        elif reason:
+        elif reason and not self.allow_unauthenticated:
             error = APIError(
-                "Set CHAT_BRIDGE_API_KEY to accept remote, forwarded, or browser-origin requests "
-                f"({reason}). Loopback binding alone does not make a proxy request local.",
+                "Set an API key (--api-key, CHAT_BRIDGE_API_KEY, or --generate-api-key) to "
+                f"accept remote, forwarded, or browser-origin requests ({reason}), or start "
+                "the bridge with --allow-unauthenticated. Loopback binding alone does not make "
+                "a proxy request local.",
                 code="api_key_required",
                 status=403,
             )

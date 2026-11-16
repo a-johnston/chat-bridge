@@ -45,7 +45,7 @@ CLI options override environment variables, which override the defaults below.
 | `--upstream URL` | per [profile](#profiles) | Upstream Chat Completions base URL, normally ending in `/v1` (not the full endpoint). Env: `CHAT_BRIDGE_UPSTREAM`. |
 | `--profile NAME` | `generic` | Backend profile: `generic`, `basalt`, or `ninfer`. Env: `CHAT_BRIDGE_PROFILE`. |
 | `--model ID` | none | Fallback model for requests that don't name one (directly or via their predecessor). Env: `CHAT_BRIDGE_MODEL`. |
-| `--host ADDR` | `127.0.0.1` | Listen address. Non-loopback addresses require `CHAT_BRIDGE_API_KEY`. |
+| `--host ADDR` | `127.0.0.1` | Listen address. Non-loopback addresses require an API key or `--allow-unauthenticated`. |
 | `--port PORT` | `8090` | Listen port. |
 | `--cache-policy POLICY` | `lru` | `lru` keeps earlier responses for branching and regenerate. `replace` drops a response once its successor is stored; use it only for linear clients. |
 | `--cache-entries N` | `256` | Maximum number of stored responses. |
@@ -54,16 +54,16 @@ CLI options override environment variables, which override the defaults below.
 | `--max-upstream-mib N` | `256` | Size limit for one backend response or an entire backend stream. |
 | `--timeout SECONDS` | `600` | Upstream timeout per connect/read/write operation, not per generation. |
 | `--heartbeat-interval SECONDS` | `15` | Interval between `response.in_progress` keep-alives on Responses streams. |
-| `--cors-origin ORIGIN` | none | Exact browser origin to allow, such as `https://chat.example.com`. Repeatable. Requires `CHAT_BRIDGE_API_KEY`. |
+| `--api-key KEY` | none | Bridge API key that clients must send as a bearer token. Env: `CHAT_BRIDGE_API_KEY`. |
+| `--generate-api-key [LENGTH]` | off | Generate an API key of `LENGTH` lowercase letters and digits (default 16) for this run, print it at startup, and require it. It's printed in dash-separated groups of 4, like `k3vq-8m2x-…`; the dashes are part of the key. |
+| `--allow-unauthenticated` | off | Accept requests from any client without an API key. Does not allow remote media URLs. |
+| `--cors-origin ORIGIN` | none | Browser origin to allow, such as `https://chat.example.com`, or `*` for any. Repeatable. Requires an API key or `--allow-unauthenticated`. |
 | `--allow-remote-media-urls` | off | Let remote clients send HTTP(S) media URLs instead of inline `data:` URLs. See [Security](#security). |
 | `--media LIST` | per profile | Replace the profile's media support with a comma-separated subset of `images,video,files,tool_media`. `''` disables all media. |
 
-Keys are set only through the environment:
-
-| Variable | Description |
-| --- | --- |
-| `CHAT_BRIDGE_API_KEY` | Bearer token that clients must send. Without it, only direct local requests are accepted. |
-| `CHAT_BRIDGE_UPSTREAM_API_KEY` | Bearer token sent to the upstream. Client `Authorization` headers are never forwarded. |
+`--api-key`, `--generate-api-key`, and `--allow-unauthenticated` can't be combined; any of them
+overrides `CHAT_BRIDGE_API_KEY`. To send a bearer token to the upstream, set
+`CHAT_BRIDGE_UPSTREAM_API_KEY`; client `Authorization` headers are never forwarded.
 
 At startup the bridge logs whether the upstream's `/models` endpoint is reachable, and starts
 either way.
@@ -96,14 +96,15 @@ example. Requests that use a feature the profile doesn't support are rejected.
 
 ## Security
 
-- Without `CHAT_BRIDGE_API_KEY`, the bridge only accepts direct local requests: a loopback peer and
-  `Host`, no proxy forwarding headers, and no browser `Origin`. With a key, every route requires it,
-  including `/health`.
+- Without an API key, the bridge only accepts direct local requests: a loopback peer and `Host`, no
+  proxy forwarding headers, and no browser `Origin`. `--allow-unauthenticated` lifts this and
+  accepts any client. With a key, every route requires it, including `/health`.
 - **Set a key before exposing the bridge through any proxy or tunnel**, including a funnel to
   loopback. A proxy that strips forwarding headers is indistinguishable from a local client.
 - The key protects one shared cache. There is no per-user isolation or rate limiting, so put an
   exposed bridge behind a proxy that provides them.
-- Remote, proxied, and browser clients must send media inline as `data:` URLs. Only enable
+- Remote, proxied, and browser clients must send media inline as `data:` URLs, even with
+  `--allow-unauthenticated`. Only enable
   `--allow-remote-media-urls` once the upstream restricts which URLs it will fetch (e.g. Basalt
   `--image-url-host`); the bridge does not check DNS or redirects.
 - Upstream requests always carry `X-Forwarded-For`, so a backend such as Basalt applies its
@@ -112,12 +113,12 @@ example. Requests that use a feature the profile doesn't support are rejected.
 For a browser frontend behind a funnel:
 
 ```sh
-export CHAT_BRIDGE_API_KEY="$(openssl rand -hex 32)"
-uv run chat-bridge --profile basalt --cors-origin https://YOUR_FRONTEND_ORIGIN
+uv run chat-bridge --profile basalt --generate-api-key --cors-origin https://YOUR_FRONTEND_ORIGIN
 ```
 
-The frontend sends `Authorization: Bearer <key>` to the funnel's `/v1` URL. Supply the key at
-runtime; don't embed it in public JavaScript.
+The bridge prints the key at startup, and the frontend sends it as `Authorization: Bearer <key>` to
+the funnel's `/v1` URL. A generated key changes on every restart; use `--api-key` or
+`CHAT_BRIDGE_API_KEY` for a stable one. Don't embed the key in public JavaScript.
 
 ## API
 

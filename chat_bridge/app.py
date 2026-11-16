@@ -570,7 +570,11 @@ def create_app(settings: Settings | None = None, upstream_client: httpx.AsyncCli
                 ],
                 expose_headers=["X-Request-Id", "Accept-Encoding", "Retry-After"],
             ),
-            Middleware(AccessControl, api_key=settings.api_key),
+            Middleware(
+                AccessControl,
+                api_key=settings.api_key,
+                allow_unauthenticated=settings.allow_unauthenticated,
+            ),
         ],
         exception_handlers={APIError: api_error, httpx.HTTPError: transport_error},
     )

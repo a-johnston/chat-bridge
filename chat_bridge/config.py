@@ -41,6 +41,8 @@ class Settings:
     heartbeat_interval: float = 15.0
     cors_origins: tuple[str, ...] = ()
     allow_remote_media_urls: bool = False
+    # Accept remote, proxied, and browser requests without a key. Media URL policy is separate.
+    allow_unauthenticated: bool = False
 
     def __post_init__(self):
         if self.profile not in PROFILES:
@@ -68,10 +70,18 @@ class Settings:
                 if not isinstance(key, str) or not key.strip():
                     raise ValueError(f"{name} must be nonempty when configured")
                 object.__setattr__(self, name, key.strip())
-        if self.cors_origins and not self.api_key:
-            raise ValueError("cors_origins requires api_key (CHAT_BRIDGE_API_KEY)")
+        if self.allow_unauthenticated and self.api_key is not None:
+            raise ValueError("allow_unauthenticated conflicts with api_key")
+        if self.cors_origins and not (self.api_key or self.allow_unauthenticated):
+            raise ValueError(
+                "cors_origins requires api_key (--api-key, CHAT_BRIDGE_API_KEY, or "
+                "--generate-api-key) or allow_unauthenticated (--allow-unauthenticated)"
+            )
         origins = []
         for origin in self.cors_origins:
+            if origin == "*":
+                origins.append(origin)
+                continue
             try:
                 parsed = urlsplit(origin)
                 _ = parsed.port
@@ -88,8 +98,10 @@ class Settings:
             except ValueError:
                 valid = False
             if not valid:
-                raise ValueError(f"cors origin must be an exact HTTP(S) origin: {origin!r}")
+                raise ValueError(f"cors origin must be an exact HTTP(S) origin or '*': {origin!r}")
             origins.append(origin.rstrip("/"))
+        # A wildcard allows every origin; explicit entries beside it are redundant.
+        origins = ["*"] if "*" in origins else origins
         object.__setattr__(self, "cors_origins", tuple(dict.fromkeys(origins)))
 
     @property

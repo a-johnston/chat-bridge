@@ -239,10 +239,56 @@ async def test_cors_is_opt_in_and_does_not_grant_access(bridge_factory):
     assert not h.requests
 
 
+async def test_wildcard_cors_still_requires_the_key(bridge_factory):
+    h = await bridge_factory(api_key="key", cors_origins=(ORIGIN, "*"))
+    origin = {"origin": "https://anywhere.example"}
+    r = await h.client.options(
+        "/v1/responses",
+        headers={
+            **origin,
+            "access-control-request-method": "POST",
+            "access-control-request-headers": "Authorization",
+        },
+    )
+    assert r.status_code == 200 and r.headers["access-control-allow-origin"] == "*"
+    assert "authorization" in r.headers["access-control-allow-headers"].lower()
+    r = await h.client.post("/v1/responses", headers=origin, json={"input": "x"})
+    assert r.status_code == 401 and r.headers["access-control-allow-origin"] == "*"
+    assert not h.requests
+    r = await h.client.post("/v1/responses", headers={**origin, **AUTH}, json={"input": "x"})
+    assert r.status_code == 200, r.text
+    assert r.headers["access-control-allow-origin"] == "*"
+
+
+async def test_allow_unauthenticated_accepts_any_client_but_keeps_media_guard(bridge_factory):
+    h = await bridge_factory(allow_unauthenticated=True, cors_origins=("*",), profile="basalt")
+    headers = {**FORWARDED, "origin": "https://anywhere.example"}
+    r = await h.client.post("/v1/responses", headers=headers, json={"input": "x"})
+    assert r.status_code == 200, r.text
+    assert r.headers["access-control-allow-origin"] == "*"
+    image = {"type": "input_image", "image_url": "http://127.0.0.1:18181/health"}
+    r = await h.client.post(
+        "/v1/responses",
+        headers=headers,
+        json={"input": [{"role": "user", "content": [image]}]},
+    )
+    assert r.status_code == 400, r.text
+    assert r.json()["error"]["code"] == "remote_media_url_disabled"
+    assert len(h.requests) == 1
+
+
+def test_wildcard_cors_origin_replaces_explicit_origins():
+    assert Settings(api_key="key", cors_origins=(ORIGIN, "*")).cors_origins == ("*",)
+
+
+def test_allow_unauthenticated_conflicts_with_key():
+    with pytest.raises(ValueError, match="conflicts with api_key"):
+        Settings(api_key="key", allow_unauthenticated=True)
+
+
 @pytest.mark.parametrize(
     "origin",
     [
-        "*",
         "null",
         "https://*.example.com",
         "https://a/path",
@@ -259,3 +305,4 @@ def test_invalid_cors_origins_are_rejected(origin):
 def test_cors_requires_configured_key():
     with pytest.raises(ValueError, match="requires api_key"):
         Settings(cors_origins=(ORIGIN,))
+    assert Settings(allow_unauthenticated=True, cors_origins=(ORIGIN,)).cors_origins == (ORIGIN,)
