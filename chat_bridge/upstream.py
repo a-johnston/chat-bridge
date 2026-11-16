@@ -32,18 +32,43 @@ async def read_limited(response, limit):
     return bytes(body)
 
 
+async def client_disconnected(request):
+    """Return once the client disconnects. Call only after the request body is consumed."""
+    while (await request.receive())["type"] != "http.disconnect":
+        pass
+
+
+async def unless_disconnected(request, work):
+    """Await a coroutine, cancelling it (and its backend request) if the client leaves first.
+
+    Servers do not cancel a handler when its client disconnects, so a non-streaming request
+    would otherwise keep inference running until the backend finishes for nobody.
+    """
+    task = asyncio.ensure_future(work)
+    watcher = asyncio.create_task(client_disconnected(request))
+    try:
+        await asyncio.wait({task, watcher}, return_when=asyncio.FIRST_COMPLETED)
+        if task.done():
+            return task.result()
+        raise APIError(
+            "Client disconnected while waiting for the backend.",
+            code="client_disconnected",
+            status=499,
+        )
+    finally:
+        with anyio.CancelScope(shield=True):
+            task.cancel()
+            watcher.cancel()
+            await asyncio.gather(task, watcher, return_exceptions=True)
+
+
 async def wait_for_headers(request, pending, interval):
     """Allow quick upstream failures to keep their HTTP status, with a bounded grace period.
 
     The pending operation is not cancelled on timeout: it becomes part of the SSE producer.
     A peer that leaves during the grace period must not leave inference running in the back.
     """
-
-    async def disconnected():
-        while (await request.receive())["type"] != "http.disconnect":
-            pass
-
-    watcher = asyncio.create_task(disconnected())
+    watcher = asyncio.create_task(client_disconnected(request))
     try:
         done, _ = await asyncio.wait(
             {pending, watcher}, timeout=interval, return_when=asyncio.FIRST_COMPLETED

@@ -242,8 +242,9 @@ recover by resending full input.
   this budget. There is no admission limit yet, so this is not an Internet-facing multi-tenant service.
 - Failed or unstored generations do not replace the parent. Disconnecting an unfinished stream
   closes the upstream and does not commit it; a generation that finished before the disconnect
-  was observed may already have committed. Non-streaming requests can finish after disconnect. `store:false` can read a
-  stored predecessor but does not cache its own ID. Incomplete generations with a valid finish
+  was observed may already have committed. Disconnecting while a non-streaming request (Responses
+  or Chat Completions) or a stream's headers are pending cancels the backend request the same way.
+  `store:false` can read a stored predecessor but does not cache its own ID. Incomplete generations with a valid finish
   reason are stored; interrupted/broken streams are not. Known oversized input history is rejected
   with 413 **before** inference. The final snapshot is checked again because output size cannot be
   predicted: output/logprobs can still overflow the cache after text has streamed, in which case the

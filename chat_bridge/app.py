@@ -21,7 +21,14 @@ from .errors import APIError, unsupported, upstream_error
 from .output import Assembler, new_id
 from .security import AccessControl, validate_media_urls
 from .translate import input_messages, request_options, string, validate_tool_history
-from .upstream import chat_events, parse_json, read_limited, wait_for_headers, with_heartbeats
+from .upstream import (
+    chat_events,
+    parse_json,
+    read_limited,
+    unless_disconnected,
+    wait_for_headers,
+    with_heartbeats,
+)
 
 logger = logging.getLogger("uvicorn.error")
 
@@ -157,21 +164,40 @@ def create_app(settings: Settings | None = None, upstream_client: httpx.AsyncCli
             if name in request.headers:
                 headers[name] = request.headers[name]
         body = await anyio.to_thread.run_sync(json_bytes, payload)
-        upstream = await open_upstream(
-            request, settings.endpoint("chat/completions"), headers=headers, content=body
-        )
+        upstream = None
+
+        async def forward():
+            # The complete body, or None once SSE headers arrive: the stream is relayed below,
+            # where StreamingResponse itself stops on disconnect.
+            nonlocal upstream
+            upstream = await open_upstream(
+                request, settings.endpoint("chat/completions"), headers=headers, content=body
+            )
+            content_type = upstream.headers.get("content-type", "").split(";")[0].strip()
+            if content_type == "text/event-stream":
+                return None
+            try:
+                return await read_limited(upstream, settings.max_upstream_bytes)
+            finally:
+                with anyio.CancelScope(shield=True):
+                    await upstream.aclose()
+
+        try:
+            data = await unless_disconnected(request, forward())
+        except BaseException:
+            # Covers an SSE response that opened just as this handler was cancelled.
+            if upstream is not None:
+                with anyio.CancelScope(shield=True):
+                    await upstream.aclose()
+            raise
         # httpx decodes content encodings; do not forward stale length/encoding headers.
         response_headers = {
             name: upstream.headers[name]
             for name in ("content-type", "x-request-id", "retry-after")
             if name in upstream.headers
         }
-        if upstream.headers.get("content-type", "").split(";")[0].strip() != "text/event-stream":
-            try:
-                data = await read_limited(upstream, settings.max_upstream_bytes)
-                return Response(data, status_code=upstream.status_code, headers=response_headers)
-            finally:
-                await upstream.aclose()
+        if data is not None:
+            return Response(data, status_code=upstream.status_code, headers=response_headers)
         # As for Responses SSE: keep caches and reverse proxies (e.g. nginx) from buffering.
         response_headers.update({"cache-control": "no-cache", "x-accel-buffering": "no"})
 
@@ -278,12 +304,17 @@ def create_app(settings: Settings | None = None, upstream_client: httpx.AsyncCli
                     await upstream.aclose()
 
         if not stream:
-            try:
+
+            async def complete():
+                nonlocal upstream
                 upstream = await open_upstream(
                     request, settings.endpoint("chat/completions"), headers=headers, content=body
                 )
                 await check_upstream(upstream)
-                raw = await read_limited(upstream, settings.max_upstream_bytes)
+                return await read_limited(upstream, settings.max_upstream_bytes)
+
+            try:
+                raw = await unless_disconnected(request, complete())
                 assembler.feed(parse_json(raw), collected=True)
                 response = assembler.finish()
                 data = await commit(response)
