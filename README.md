@@ -144,3 +144,7 @@ uv run pytest
 uv run ruff check .
 uv run ruff format --check .
 ```
+
+## License
+
+Licensed under the [Apache License 2.0](LICENSE).
