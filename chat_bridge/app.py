@@ -304,7 +304,17 @@ def create_app(settings: Settings | None = None, upstream_client: httpx.AsyncCli
             await anyio.lowlevel.checkpoint_if_cancelled()
             if node is not None:
                 # No await during mutation/eviction: a cancelled preparation never evicts.
-                cache.put(node)
+                try:
+                    cache.put(node)
+                except APIError as error:
+                    if error.code != "cache_entry_too_large":
+                        raise
+                    # check_fits could not count the reply before inference. The reply exists
+                    # now: return it unstored rather than fail it, and the client's next request
+                    # resends the full history. put changes nothing when it refuses.
+                    logger.warning("Response %s not stored: over the cache byte budget.", rid)
+                    response["store"] = False
+                    data = json_bytes(response)
             return data
 
         upstream = None

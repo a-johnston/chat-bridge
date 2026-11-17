@@ -26,7 +26,7 @@ CLI options override environment variables, which override the defaults below.
 | `--port PORT` | `8090` | Listen port. |
 | `--cache-branches N` | `256` | Maximum number of stored conversation branches. See [stored responses](#stored-responses). |
 | `--cache-mib N` | `256` | Cache budget, in MiB of serialized messages and responses. Shared history counts once. |
-| `--max-payload-mib N` | `64` | Request size limit, applied to both compressed and decompressed bytes. |
+| `--max-payload-mib N` | `256` | Request size limit, applied to both compressed and decompressed bytes. Matches Basalt's default, so a client that lost its chain can resend the whole history. |
 | `--max-upstream-mib N` | `256` | Size limit for one backend response or an entire backend stream. |
 | `--timeout SECONDS` | `600` | Upstream timeout per connect/read/write operation, not per generation. |
 | `--heartbeat-interval SECONDS` | `15` | Interval between `response.in_progress` keep-alives on Responses streams. |

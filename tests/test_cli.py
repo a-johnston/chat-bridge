@@ -3,6 +3,7 @@ import sys
 
 import pytest
 
+from chat_bridge import Settings
 from chat_bridge.__main__ import main
 
 
@@ -47,7 +48,7 @@ def test_help_describes_all_options_and_defaults(cli_help):
         "--port": ("Listen TCP port", "8090"),
         "--cache-branches": ("Maximum number of stored conversation branches", "256"),
         "--cache-mib": ("counting shared conversation prefixes once", "256"),
-        "--max-payload-mib": ("wire bytes and decompressed bytes", "64"),
+        "--max-payload-mib": ("wire bytes and decompressed bytes", "256"),
         "--max-upstream-mib": ("entire decoded SSE stream", "256"),
         "--heartbeat-interval": ("typed response.in_progress SSE keep-alives", "15"),
         "--api-key": ("Bridge API key that clients must send", "CHAT_BRIDGE_API_KEY"),
@@ -70,6 +71,11 @@ def test_help_describes_all_options_and_defaults(cli_help):
     assert "--media '' disables all media" in sections["--media"]
     assert "Environment variables:" in output
     assert "Run one worker" in output
+
+
+def test_default_payload_limit_takes_a_full_history_resend():
+    # A client that lost its chain resends everything; match Basalt's own 256 MiB default.
+    assert Settings().max_body_bytes == 256 * 1024 * 1024
 
 
 def test_help_uses_profile_upstream_default(cli_help):

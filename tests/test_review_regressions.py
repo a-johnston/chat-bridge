@@ -235,7 +235,9 @@ async def test_known_oversized_history_fails_before_inference(bridge_factory):
     assert (await h.client.get("/v1/responses/" + parent)).status_code == 200
 
 
-async def test_unpredictable_generated_cache_overflow_still_fails_explicitly(bridge_factory):
+async def test_unpredictable_generated_cache_overflow_completes_explicitly_unstored(
+    bridge_factory,
+):
     def respond(request, body):
         if not body["stream"]:
             return completion()
@@ -248,6 +250,8 @@ async def test_unpredictable_generated_cache_overflow_still_fails_explicitly(bri
     )
     es = events(r)
     assert any(e["type"] == "response.output_text.delta" for e in es)
-    assert es[-1]["type"] == "response.failed"
-    assert es[-1]["response"]["error"]["code"] == "cache_entry_too_large"
+    # The generated reply is kept for the client, marked unstored so it resends the history.
+    assert es[-1]["type"] == "response.completed"
+    assert es[-1]["response"]["store"] is False
+    assert (await h.client.get("/v1/responses/" + es[-1]["response"]["id"])).status_code == 404
     assert (await h.client.get("/v1/responses/" + parent)).status_code == 200

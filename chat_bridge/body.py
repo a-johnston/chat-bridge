@@ -1,6 +1,7 @@
 import json
 import zlib
 
+import anyio
 from starlette.requests import Request
 
 from .errors import APIError
@@ -28,7 +29,12 @@ async def json_body(request: Request, limit: int):
                 code="payload_too_large",
                 status=413,
             )
-    raw = bytes(data)
+    # Decoding a body near the limit takes a few hundred ms: keep it off the event loop, where
+    # it would stall every other stream's heartbeats.
+    return await anyio.to_thread.run_sync(decode, bytes(data), encoding, limit)
+
+
+def decode(raw, encoding, limit):
     if encoding != "identity":
         raw = decompress(raw, encoding, limit)
     try:

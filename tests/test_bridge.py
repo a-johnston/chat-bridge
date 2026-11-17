@@ -1,11 +1,14 @@
 import asyncio
 import gzip
 import json
+import threading
+from types import SimpleNamespace
 
 import httpx
 import pytest
 from conftest import completion
 
+from chat_bridge import body
 from chat_bridge.body import zstd
 
 
@@ -65,6 +68,16 @@ async def test_lru_store_false_and_failure_are_non_destructive(bridge_factory):
     assert error.status_code == 400
     assert error.json()["error"]["code"] == "context_length_exceeded"
     assert (await h.client.get("/v1/responses/" + c["id"])).status_code == 200
+
+
+async def test_reply_too_large_to_store_is_returned_unstored(bridge_factory):
+    # The input fits the budget, so inference runs; the reply pushes the chain over it.
+    h = await bridge_factory(cache_bytes=200)
+    r = await create(h)
+    assert r["status"] == "completed" and r["store"] is False
+    assert r["output"][0]["content"][0]["text"] == "Hello"
+    assert (await h.client.get("/v1/responses/" + r["id"])).status_code == 404
+    assert not h.app.state.cache.nodes
 
 
 async def test_parallel_children_capture_parent_before_eviction(bridge_factory):
@@ -208,6 +221,27 @@ async def test_compression_and_concatenated_frames(bridge_factory, encoding, com
         "/v1/responses", content=compress(b"x" * 10000), headers={"content-encoding": encoding}
     )
     assert response.status_code == 413
+
+
+@pytest.mark.parametrize("encoding,compress", [("identity", bytes), ("gzip", gzip.compress)])
+async def test_body_is_decoded_off_the_event_loop(bridge_factory, monkeypatch, encoding, compress):
+    # A large body must not stall other streams' heartbeats while it is decoded.
+    loop_thread = threading.get_ident()
+    threads = []
+
+    def loads(*args, **kwargs):
+        threads.append(threading.get_ident())
+        return json.loads(*args, **kwargs)
+
+    monkeypatch.setattr(body, "json", SimpleNamespace(loads=loads))
+    h = await bridge_factory()
+    response = await h.client.post(
+        "/v1/responses",
+        content=compress(json.dumps({"input": "Hi"}).encode()),
+        headers={"content-encoding": encoding},
+    )
+    assert response.status_code == 200, response.text
+    assert threads and loop_thread not in threads
 
 
 async def test_body_and_auth_errors(bridge_factory):

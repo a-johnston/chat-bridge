@@ -191,6 +191,17 @@ async def test_failed_stream_never_commits(bridge_factory, values):
     assert not any(e["type"] == "response.completed" for e in es)
 
 
+async def test_streamed_reply_too_large_to_store_completes_unstored(bridge_factory):
+    response, _ = streaming([chunk({"content": "Hello"}), chunk(finish="stop")])
+    h = await bridge_factory(lambda r, b: response, cache_bytes=200)
+    r = await h.client.post("/v1/responses", json={"input": "x", "stream": True})
+    es = events(r)
+    assert es[-1]["type"] == "response.completed"
+    assert es[-1]["response"]["store"] is False
+    assert es[-1]["response"]["output"][0]["content"][0]["text"] == "Hello"
+    assert not h.app.state.cache.nodes
+
+
 async def test_fragmented_name_late_id_and_null_thinking(bridge_factory):
     response, _ = streaming(
         [

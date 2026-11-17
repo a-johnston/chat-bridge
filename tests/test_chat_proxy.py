@@ -78,6 +78,27 @@ async def test_chat_proxy_preserves_backend_errors(bridge_factory):
         ({"type": "file", "file": None}, False),
         ({"type": "image_url", "image_url": {"url": 1}}, False),
         ({"type": "file", "file": {"file_data": "data:application/pdf;base64,AA=="}}, False),
+        # Other spellings backends read (Basalt: llama.cpp, Responses and Anthropic shapes).
+        ({"type": "input_image", "image_url": "/etc/passwd"}, True),
+        ({"type": "input_video", "input_video": {"url": "http://169.254.169.254/v"}}, True),
+        ({"type": "input_video", "video_url": "/home/user/clip.mp4"}, True),
+        ({"type": "image", "source": {"type": "url", "url": "http://127.0.0.1/a.png"}}, True),
+        ({"type": "image", "source": {"path": "/etc/passwd"}}, True),
+        ({"type": "video", "source": "/home/user/clip.mp4"}, True),
+        ({"type": "document", "source": {"type": "url", "url": "http://internal/a.pdf"}}, True),
+        (
+            {
+                "type": "document",
+                "source": {
+                    "type": "content",
+                    "content": [{"type": "image", "source": {"type": "url", "url": "/x.png"}}],
+                },
+            },
+            True,
+        ),
+        ({"type": "input_video", "input_video": {"data": "AAAA", "format": "mp4"}}, False),
+        ({"type": "image", "source": {"type": "base64", "data": "AAAA"}}, False),
+        ({"type": "video", "source": "data:video/mp4;base64,AAAA"}, False),
     ],
 )
 async def test_chat_proxy_retains_remote_media_guard(bridge_factory, part, blocked):
@@ -95,3 +116,16 @@ async def test_chat_proxy_retains_remote_media_guard(bridge_factory, part, block
         # Not a URL: the upstream, not the bridge, decides whether the part is valid.
         assert response.status_code == 200, response.text
         assert h.requests[0][1]["messages"][0]["content"] == [part]
+
+
+async def test_chat_proxy_guard_covers_a_single_part_object(bridge_factory):
+    # Basalt reads an object as a one-part content list.
+    h = await bridge_factory(api_key="key")
+    response = await h.client.post(
+        "/v1/chat/completions",
+        headers={"authorization": "Bearer key", "x-forwarded-for": "203.0.113.1"},
+        json={"messages": [{"role": "user", "content": {"type": "video", "source": "/a.mp4"}}]},
+    )
+    assert response.status_code == 400, response.text
+    assert response.json()["error"]["code"] == "remote_media_url_disabled"
+    assert not h.requests

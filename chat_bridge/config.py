@@ -41,7 +41,8 @@ class Settings:
     media: tuple[str, ...] | None = None
     cache_branches: int = 256
     cache_bytes: int = 256 * 1024 * 1024
-    max_body_bytes: int = 64 * 1024 * 1024
+    # As Basalt's own default: a client that lost its chain resends its whole history.
+    max_body_bytes: int = 256 * 1024 * 1024
     max_upstream_bytes: int = 256 * 1024 * 1024
     timeout: float = 600.0
     heartbeat_interval: float = 15.0

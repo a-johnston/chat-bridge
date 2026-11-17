@@ -92,7 +92,7 @@ def main():
     parser.add_argument(
         "--max-payload-mib",
         type=int,
-        default=64,
+        default=256,
         help="Request size limit in MiB, applied separately to wire bytes and decompressed bytes",
     )
     parser.add_argument(

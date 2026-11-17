@@ -117,6 +117,30 @@ class AccessControl:
             await self.app(scope, receive, send)
 
 
+# Keys whose string value a backend may read as a media location (a URL or a local path), across
+# the part shapes backends accept: OpenAI, llama.cpp, Responses and Anthropic (Basalt reads all
+# of them, including a document's nested content blocks). Matched at any depth, whatever the part
+# type, so a shape the bridge has never seen still fails closed. A bare string where an object
+# belongs ("file": "http://...") counts as a location too.
+LOCATION_KEYS = frozenset(
+    {"url", "path", "source", "file", "file_url", "image_url", "video_url", "input_video"}
+)
+
+
+def media_locations(content):
+    """Every string under a location key in message content (a list, or one part object)."""
+    stack = [(None, content)]  # Iterative: client JSON may nest deeper than the recursion limit.
+    while stack:
+        key, value = stack.pop()
+        if isinstance(value, str):
+            if key in LOCATION_KEYS:
+                yield value
+        elif isinstance(value, dict):
+            stack.extend(value.items())
+        elif isinstance(value, list):
+            stack.extend((None, item) for item in value)
+
+
 def validate_media_urls(messages):
     """Inspect complete reconstructed history, including tool results and cached media.
 
@@ -124,21 +148,14 @@ def validate_media_urls(messages):
     again. Remote clients use inline data by default; URL opt-in needs an upstream allowlist.
     """
     for message in messages:
-        if not isinstance(message.get("content"), list):
+        content = message.get("content")
+        if not isinstance(content, (list, dict)):
             continue
-        for part in message["content"]:
-            kind = part.get("type")
-            value = None
-            # Raw Chat Completions input reaches this check unvalidated: tolerate any shape,
-            # and treat a bare string where an object belongs as a possible URL (fail closed).
-            if kind in ("image_url", "video_url", "file"):
-                value = part.get(kind)
-                if isinstance(value, dict):
-                    value = value.get("file_url" if kind == "file" else "url")
-            if isinstance(value, str) and value[:5].lower() != "data:":
-                raise APIError(
-                    "Remote media URLs are disabled. Upload data: URLs instead, or have the "
-                    "operator enable --allow-remote-media-urls with upstream URL restrictions.",
-                    "input",
-                    "remote_media_url_disabled",
-                )
+        # Raw Chat Completions input reaches this check unvalidated: tolerate any shape.
+        if any(value[:5].lower() != "data:" for value in media_locations(content)):
+            raise APIError(
+                "Remote media URLs are disabled. Upload data: URLs instead, or have the "
+                "operator enable --allow-remote-media-urls with upstream URL restrictions.",
+                "input",
+                "remote_media_url_disabled",
+            )
