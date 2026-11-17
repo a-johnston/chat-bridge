@@ -32,7 +32,7 @@ def chat_payload(options, history, instructions=None):
     return b"".join(parts), len(history_data)
 
 
-def snapshot_size(history_size, history_count, message_size, response_size):
-    """Exact size of [history + [message], response], without encoding history again."""
-    # Append a comma only if the history array already has an element. Outer array: [ , ].
-    return history_size + message_size + bool(history_count) + response_size + 3
+def extended_size(history_size, history_count, message_size):
+    """Exact encoded size of history + [message], without encoding history again."""
+    # Append a comma only if the history array already has an element.
+    return history_size + message_size + bool(history_count)

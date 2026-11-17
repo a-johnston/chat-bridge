@@ -14,9 +14,9 @@ from starlette.responses import JSONResponse, Response, StreamingResponse
 from starlette.routing import Route
 
 from .body import json_body
-from .cache import ResponseCache, Snapshot
-from .config import Settings
-from .encoding import chat_payload, json_bytes, snapshot_size
+from .cache import Node, ResponseCache
+from .config import MEDIA_KINDS, Settings
+from .encoding import chat_payload, extended_size, json_bytes
 from .errors import APIError, unsupported, upstream_error
 from .output import Assembler, new_id
 from .security import AccessControl, validate_media_urls
@@ -52,7 +52,7 @@ def sse(event):
 
 def create_app(settings: Settings | None = None, upstream_client: httpx.AsyncClient | None = None):
     settings = settings or Settings()
-    cache = ResponseCache(settings.cache_entries, settings.cache_bytes, settings.cache_policy)
+    cache = ResponseCache(settings.cache_branches, settings.cache_bytes)
     # Client-chosen IDs are live aliases; the upstream always receives our response ID.
     aliases = {}
 
@@ -231,8 +231,14 @@ def create_app(settings: Settings | None = None, upstream_client: httpx.AsyncCli
         payload = request_options(req, model, stream)
         if "input" not in req and parent is None:
             raise APIError("input is required.", "input", "missing_required_parameter")
-        history = copy.deepcopy(parent.messages) if parent else []
-        history.extend(input_messages(req.get("input", []), settings.caps))
+        # A new list over shared message dicts: nothing below mutates a message, only the list.
+        history = parent.history() if parent else []
+        prefix = len(history)
+        history.extend(
+            input_messages(
+                req.get("input", []), tool_media=settings.caps.tool_media, media=settings.media
+            )
+        )
         validate_tool_history(history)
         if request.state.remote_reason and not settings.allow_remote_media_urls:
             validate_media_urls(history)
@@ -252,7 +258,7 @@ def create_app(settings: Settings | None = None, upstream_client: httpx.AsyncCli
             chat_payload, payload, history, instructions
         )
         if req.get("store", True):
-            cache.check_size(history_size)
+            cache.check_fits(parent, history_size)
         headers = upstream_headers(request)
         headers["x-session-id"] = session
         rid = new_id("resp")
@@ -275,19 +281,30 @@ def create_app(settings: Settings | None = None, upstream_client: httpx.AsyncCli
         def encode_result(response):
             data = json_bytes(response)
             if not req.get("store", True):
-                return data, None, 0
+                return data, None
             message = copy.deepcopy(assembler.message)
-            size = snapshot_size(history_size, len(history), len(json_bytes(message)), len(data))
-            return data, Snapshot(history + [message], response, session, model), size
+            history_bytes = extended_size(history_size, len(history), len(json_bytes(message)))
+            # Tool result reordering never reaches into the parent's messages, which end with
+            # an assistant turn, so the new messages are exactly those after the prefix.
+            node = Node.create(
+                parent,
+                response,
+                history[prefix:] + [message],
+                session,
+                model,
+                history_bytes=history_bytes,
+                response_bytes=len(data),
+            )
+            return data, node
 
         async def commit(response):
             if stream and not req.get("store", True):
                 return None
-            data, snapshot, size = await anyio.to_thread.run_sync(encode_result, response)
+            data, node = await anyio.to_thread.run_sync(encode_result, response)
             await anyio.lowlevel.checkpoint_if_cancelled()
-            if snapshot is not None:
-                # No await during mutation/eviction: a cancelled preparation never evicts a parent.
-                cache.put(snapshot, previous, serialized_size=size)
+            if node is not None:
+                # No await during mutation/eviction: a cancelled preparation never evicts.
+                cache.put(node)
             return data
 
         upstream = None
@@ -401,11 +418,11 @@ def create_app(settings: Settings | None = None, upstream_client: httpx.AsyncCli
 
     async def stored_response(request):
         rid = request.path_params["response_id"]
-        snapshot = cache.get(rid)
+        node = cache.get(rid)
         if request.method == "DELETE":
             cache.delete(rid)
             return JSONResponse({"id": rid, "object": "response.deleted", "deleted": True})
-        return JSONResponse(snapshot.response)
+        return JSONResponse(node.response)
 
     async def answer_now(request):
         if not settings.caps.answer_now:
@@ -470,6 +487,7 @@ def create_app(settings: Settings | None = None, upstream_client: httpx.AsyncCli
 
     async def props(request):
         caps = settings.caps
+        media = [k for k in MEDIA_KINDS if settings.allows(k)]
         native = {}
         if settings.profile == "basalt":
             response = await open_upstream(request, settings.root_endpoint("props"), method="GET")
@@ -490,8 +508,8 @@ def create_app(settings: Settings | None = None, upstream_client: httpx.AsyncCli
                     k
                     for k, flag in (
                         ("answer_now", caps.answer_now),
-                        ("documents", caps.files),
-                        ("video", caps.video),
+                        ("documents", settings.allows("files")),
+                        ("video", settings.allows("video")),
                     )
                     if flag
                 )
@@ -509,16 +527,15 @@ def create_app(settings: Settings | None = None, upstream_client: httpx.AsyncCli
                         "compressed_requests",
                         "tools",
                         "reasoning",
-                        *[
-                            k
-                            for k in ("images", "video", "files", "tool_media", "answer_now")
-                            if getattr(caps, k)
-                        ],
+                        # Media the bridge forwards; whether the model accepts it is the upstream's.
+                        *media,
+                        *(["tool_media"] if media else []),
+                        *(["answer_now"] if caps.answer_now else []),
                     ],
+                    "tool_media": "tool_message" if caps.tool_media else "user_message",
                     "content_encodings": ["identity", "gzip", "zstd"],
                     "cache": {
-                        "policy": settings.cache_policy,
-                        "max_entries": settings.cache_entries,
+                        "max_branches": settings.cache_branches,
                         "max_bytes": settings.cache_bytes,
                     },
                 },

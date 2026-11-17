@@ -2,12 +2,11 @@ import argparse
 import os
 import secrets
 import string
-from dataclasses import replace
 
 import uvicorn
 
 from .app import create_app
-from .config import PROFILES, Settings, default_upstream
+from .config import MEDIA_KINDS, PROFILES, Settings, default_upstream
 
 # Lowercase only, so a key typed by hand on another machine needs no Shift.
 KEY_ALPHABET = string.ascii_lowercase + string.digits
@@ -57,8 +56,9 @@ def main():
         "--profile",
         choices=PROFILES,
         default=os.getenv("CHAT_BRIDGE_PROFILE", "generic"),
-        help="Backend translation preset: generic (text/tools), basalt (media/answer-now), "
-        "ninfer (images/video). Does not select a model or enable backend capabilities",
+        help="Backend translation preset: generic, basalt (media in tool messages, answer_now, "
+        "native /props), or ninfer (same as generic). Does not select a model or enable "
+        "backend capabilities",
     )
     parser.add_argument(
         "--model",
@@ -75,23 +75,19 @@ def main():
     )
     parser.add_argument("--port", type=int, default=8090, help="Listen TCP port")
     parser.add_argument(
-        "--cache-policy",
-        choices=["lru", "replace"],
-        default="lru",
-        help="replace removes only the named predecessor after a stored successor commits; "
-        "lru retains predecessors for branching/retries. Both evict LRU entries at capacity",
-    )
-    parser.add_argument(
-        "--cache-entries",
+        "--cache-branches",
         type=int,
         default=256,
-        help="Maximum number of stored response snapshots",
+        help="Maximum number of stored conversation branches (responses with no stored "
+        "continuation). Each keeps the responses it continues; the least recently used "
+        "branch is evicted back to where it joins another",
     )
     parser.add_argument(
         "--cache-mib",
         type=int,
         default=256,
-        help="Cache budget in MiB of serialized snapshots, not exact Python heap usage",
+        help="Cache budget in MiB of serialized messages and responses, counting shared "
+        "conversation prefixes once; not exact Python heap usage",
     )
     parser.add_argument(
         "--max-payload-mib",
@@ -166,9 +162,9 @@ def main():
     )
     parser.add_argument(
         "--media",
-        help="Replace the profile's media gates with a comma-separated list of "
-        "images,video,files,tool_media. None keeps profile defaults "
-        "(generic: none; basalt: all four; ninfer: images/video); --media '' disables all media",
+        help="Accept only these media kinds, as a comma-separated subset of "
+        f"{','.join(MEDIA_KINDS)}. None forwards all media and lets the upstream reject what "
+        "the model can't take; --media '' disables all media",
     )
     args = parser.parse_args()
     api_key = getattr(args, "api_key", os.getenv("CHAT_BRIDGE_API_KEY"))
@@ -188,23 +184,20 @@ def main():
             "Set an API key (--api-key, CHAT_BRIDGE_API_KEY, or --generate-api-key) or pass "
             "--allow-unauthenticated before binding a non-loopback address."
         )
-    caps = PROFILES[args.profile]
+    media = None
     if args.media is not None:
-        media = set(filter(None, args.media.split(",")))
-        names = {"images", "video", "files", "tool_media"}
-        if media - names:
-            parser.error("Unknown --media capability.")
-        caps = replace(caps, **{name: name in media for name in names})
+        media = tuple(filter(None, (kind.strip() for kind in args.media.split(","))))
+        if set(media) - set(MEDIA_KINDS):
+            parser.error(f"--media takes a comma-separated subset of {','.join(MEDIA_KINDS)}.")
     try:
         settings = Settings(
             upstream_url=args.upstream,
             profile=args.profile,
-            capabilities=caps,
+            media=media,
             model=args.model,
             api_key=api_key,
             upstream_api_key=os.getenv("CHAT_BRIDGE_UPSTREAM_API_KEY"),
-            cache_policy=args.cache_policy,
-            cache_entries=args.cache_entries,
+            cache_branches=args.cache_branches,
             cache_bytes=args.cache_mib * 1024 * 1024,
             max_body_bytes=args.max_payload_mib * 1024 * 1024,
             max_upstream_bytes=args.max_upstream_mib * 1024 * 1024,

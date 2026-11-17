@@ -24,9 +24,8 @@ CLI options override environment variables, which override the defaults below.
 | `--model ID` | none | Default model for requests. Env: `CHAT_BRIDGE_MODEL`. |
 | `--host ADDR` | `127.0.0.1` | Listen address. Non-loopback addresses require an API key or `--allow-unauthenticated`. |
 | `--port PORT` | `8090` | Listen port. |
-| `--cache-policy POLICY` | `lru` | `lru` keeps earlier responses for branching and regenerate. `replace` drops a response once its successor is stored; use it only for linear clients. |
-| `--cache-entries N` | `256` | Maximum number of stored responses. |
-| `--cache-mib N` | `256` | Cache budget, in MiB of serialized conversations. |
+| `--cache-branches N` | `256` | Maximum number of stored conversation branches. See [stored responses](#stored-responses). |
+| `--cache-mib N` | `256` | Cache budget, in MiB of serialized messages and responses. Shared history counts once. |
 | `--max-payload-mib N` | `64` | Request size limit, applied to both compressed and decompressed bytes. |
 | `--max-upstream-mib N` | `256` | Size limit for one backend response or an entire backend stream. |
 | `--timeout SECONDS` | `600` | Upstream timeout per connect/read/write operation, not per generation. |
@@ -36,7 +35,7 @@ CLI options override environment variables, which override the defaults below.
 | `--allow-unauthenticated` | off | Accept requests from any client without an API key.  |
 | `--cors-origin ORIGIN` | none | Browser origin to allow, such as `https://chat.example.com`, or `*` for any. Repeatable. Requires an API key or `--allow-unauthenticated`. |
 | `--allow-remote-media-urls` | off | Let remote clients send HTTP(S) media URLs instead of inline `data:` URLs. See [Security](#security). |
-| `--media LIST` | per profile | Replace the profile's media support with a comma-separated subset of `images,video,files,tool_media`. `''` disables all media. |
+| `--media LIST` | all | Accept only these media kinds, a comma-separated subset of `images,video,files`. `''` disables all media. |
 
 `--api-key`, `--generate-api-key`, and `--allow-unauthenticated` can't be combined and they each override
 `CHAT_BRIDGE_API_KEY`. To send a bearer token to the upstream, set `CHAT_BRIDGE_UPSTREAM_API_KEY`. Client
@@ -44,19 +43,25 @@ CLI options override environment variables, which override the defaults below.
 
 ## Profiles
 
-A profile tells the bridge which Chat Completions extensions the backend accepts. It doesn't change
-what the loaded model can do: the backend must still be started with vision enabled for images, for
-example. Requests that use a feature the profile doesn't support are rejected.
+A profile tells the bridge which Chat Completions extensions the backend accepts, and so how to
+translate requests for it. It doesn't describe the loaded model. The bridge forwards images, video,
+and files to every backend as inline `data:` URLs (or HTTP(S) URLs, see [Security](#security)), and
+the backend rejects what its model can't take. Use `--media` to refuse some kinds at the bridge
+instead.
+
+Standard Chat Completions tool messages hold only text. Unless the profile supports media in tool
+results, the bridge moves any media from a batch of tool results into one user message right after
+the results, labelled with each tool call ID, and leaves a note in each tool message.
 
 ### `generic` (default)
 
 - Upstream: `http://127.0.0.1:8080/v1`
-- Text and function tools only.
+- Media in tool results moves into a user message.
 
 ### `basalt`
 
 - Upstream: `http://127.0.0.1:8091/v1`
-- Media: images, video, files (`input_file`, extracted by Basalt), and media in tool results.
+- Media in tool results stays in the tool message. Basalt also extracts `input_file` documents.
 - Enables `POST /v1/answer_now`, which asks Basalt to stop reasoning and answer. Send
   `{"response_id": "resp_..."}` or `{"session_id": "..."}`. To target a request before you have
   its response ID, create it with an `x-client-request-id` header and send that value as `request_id`.
@@ -65,7 +70,7 @@ example. Requests that use a feature the profile doesn't support are rejected.
 ### `ninfer`
 
 - Upstream: `http://127.0.0.1:8080/v1`
-- Media: images and video.
+- Currently the same as `generic`.
 
 ## API
 
@@ -75,7 +80,7 @@ example. Requests that use a feature the profile doesn't support are rejected.
 | `GET`, `DELETE /v1/responses/{id}` | Fetch or delete a stored response. |
 | `POST /v1/chat/completions` | Stateless pass-through to the upstream. |
 | `GET /v1/models`, `GET /v1/status` | Pass-through of the upstream's endpoints. |
-| `GET /props` | The bridge's profile, capabilities, and cache settings. |
+| `GET /props` | The bridge's profile, accepted media, tool media placement, and cache settings. |
 | `GET /health` | Bridge liveness; does not check the upstream. |
 | `POST /v1/answer_now` | Basalt only; see [`basalt`](#basalt). |
 
@@ -98,6 +103,18 @@ Behaviour to know about:
   are not inherited through `previous_response_id`. A chain can't switch models.
 - Each chain sends a stable `x-session-id` upstream for KV-cache affinity, or reuses the client's
   own session header.
+
+### Stored responses
+
+Stored responses form a tree. Each one keeps only the messages it adds to the response it
+continues, so continuing, regenerating, or editing from any stored response shares the earlier
+history, and every stored response stays available while a later one still needs it.
+
+When the cache reaches `--cache-branches` or `--cache-mib`, the bridge evicts the least recently
+used branch tip, one response at a time, until it fits. Using a response also counts as using
+everything it continues. Over the branch limit, a stale branch is evicted back to where it joins
+another; over the byte limit, eviction stops as soon as the cache fits. Deleting a response that
+others continue from makes it unavailable but keeps its messages for them.
 
 ## Security
 

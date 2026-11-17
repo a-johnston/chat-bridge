@@ -5,7 +5,7 @@ import pytest
 from conftest import completion
 from test_streaming import chunk, events, streaming
 
-from chat_bridge.encoding import chat_payload, json_bytes, snapshot_size
+from chat_bridge.encoding import chat_payload, extended_size, json_bytes
 from chat_bridge.security import validate_media_urls
 from chat_bridge.translate import source
 
@@ -54,11 +54,8 @@ def test_wire_encoding_and_cache_size_are_exact(history, instructions):
             }
         ],
     }
-    response = {"id": "resp_1", "output": [], "metadata": {"some": '🦊"\\'}}
-    size = snapshot_size(
-        history_size, len(history), len(json_bytes(message)), len(json_bytes(response))
-    )
-    assert size == len(json_bytes([history + [message], response]))
+    size = extended_size(history_size, len(history), len(json_bytes(message)))
+    assert size == len(json_bytes(history + [message]))
     assert json.loads(chat_payload({}, history, instructions)[0]) == {"messages": prefix + history}
 
 
@@ -116,21 +113,24 @@ async def test_history_is_serialized_once_off_loop_and_not_reencoded_by_httpx(
     assert len(wire_bodies) == 2
     assert json.loads(wire_bodies[1])["messages"][0]["content"] == "replacement"
     assert json.loads(wire_bodies[1])["messages"][1]["content"][0]["image_url"]["url"] == media
-    for snapshot, size in h.app.state.cache.entries.values():
-        expected = len(
-            real_dumps(
-                [snapshot.messages, snapshot.response],
-                ensure_ascii=False,
-                allow_nan=False,
-                separators=(",", ":"),
-            ).encode()
+
+    def encoded(value):
+        return len(
+            real_dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode()
         )
-        assert size == expected
-    assert h.app.state.cache.bytes == sum(size for _, size in h.app.state.cache.entries.values())
+
+    cache = h.app.state.cache
+    for node in cache.nodes.values():
+        chain = [node] if node.parent is None else [node.parent, node]
+        assert node.history_bytes == encoded(node.history())
+        assert node.chain_bytes == encoded(node.history()) + sum(encoded(n.response) for n in chain)
+    assert cache.bytes == sum(node.size for node in cache.nodes.values())
+    # The image is stored once, in the first response, and charged once.
+    assert cache.bytes < 2 * len(media)
     assert second.headers["content-length"] == str(len(second.content))
 
 
-async def test_unicode_cache_accounting_and_eviction_across_tool_turns(bridge_factory):
+async def test_unicode_cache_accounting_across_tool_turns(bridge_factory):
     turn = 0
 
     def respond(request, body):
@@ -154,7 +154,7 @@ async def test_unicode_cache_accounting_and_eviction_across_tool_turns(bridge_fa
             )
         return completion({"role": "assistant", "content": '答え\n"\\', "reasoning_content": "想"})
 
-    h = await bridge_factory(respond, cache_entries=1)
+    h = await bridge_factory(respond, cache_branches=1)
     first = await h.client.post("/v1/responses", json={"input": "问", "instructions": "规则"})
     # Use a JSON backend here to inspect the stored byte count without transport differences.
     second = await h.client.post(
@@ -167,11 +167,17 @@ async def test_unicode_cache_accounting_and_eviction_across_tool_turns(bridge_fa
     )
     assert second.status_code == 200, second.text
     cache = h.app.state.cache
-    assert len(cache.entries) == 1 and first.json()["id"] not in cache.entries
-    snapshot, size = cache.entries[second.json()["id"]]
-    assert size == cache.bytes == len(json_bytes([snapshot.messages, snapshot.response]))
-    assert snapshot.messages[0] == {"role": "user", "content": "问"}
-    assert snapshot.messages[1]["reasoning_content"] == "想 🦊"
+    parent, node = cache.nodes[first.json()["id"]], cache.nodes[second.json()["id"]]
+    assert list(cache.nodes) == [parent.id, node.id] and node.parent is parent
+    assert (
+        cache.bytes
+        == node.chain_bytes
+        == len(json_bytes(node.history()))
+        + sum(len(json_bytes(n.response)) for n in (parent, node))
+    )
+    assert parent.messages[0] == {"role": "user", "content": "问"}
+    assert parent.messages[1]["reasoning_content"] == "想 🦊"
+    assert [m["role"] for m in node.messages] == ["tool", "assistant"]
 
 
 async def test_nonstored_stream_skips_cache_response_encoding(bridge_factory, monkeypatch):
@@ -185,7 +191,7 @@ async def test_nonstored_stream_skips_cache_response_encoding(bridge_factory, mo
     monkeypatch.setattr("chat_bridge.app.json_bytes", forbid_encode)
     r = await h.client.post("/v1/responses", json={"input": "x", "stream": True, "store": False})
     assert r.status_code == 200 and events(r)[-1]["type"] == "response.completed"
-    assert not h.app.state.cache.entries
+    assert not h.app.state.cache.nodes
 
 
 def test_inline_media_avoids_url_parser_and_full_string_case_conversion(monkeypatch):

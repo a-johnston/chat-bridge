@@ -74,7 +74,7 @@ async def test_disconnect_during_header_wait_cleans_up_alias_and_preserves_paren
                 cancelled.set()
         return completion()
 
-    h = await bridge_factory(respond, heartbeat_interval=0.02, cache_policy="replace")
+    h = await bridge_factory(respond, heartbeat_interval=0.02)
     parent = (await h.client.post("/v1/responses", json={"input": "root"})).json()["id"]
     async with serve(h.app) as client:
         async with client.stream(
@@ -130,7 +130,7 @@ async def test_stream_errors_preserve_backend_diagnostics(bridge_factory, transp
         es = events(r)
         assert es[0]["type"] == "response.created" and es[-1]["type"] == "response.failed"
         assert es[-1]["response"]["error"] == detail
-    assert not h.app.state.cache.entries
+    assert not h.app.state.cache.nodes
 
 
 async def test_funnel_browser_path_over_real_http(bridge_factory):
@@ -203,7 +203,8 @@ async def test_default_lru_supports_regenerate_from_parent(bridge_factory):
         )
         assert r.status_code == 200, r.text
         assert (await h.client.get("/v1/responses/" + parent)).status_code == 200
-    assert (await h.client.get("/props")).json()["bridge"]["cache"]["policy"] == "lru"
+    cache = (await h.client.get("/props")).json()["bridge"]["cache"]
+    assert cache == {"max_branches": 256, "max_bytes": 256 * 1024 * 1024}
 
 
 async def test_upstream_and_request_limits_are_independent(bridge_factory):
@@ -240,7 +241,7 @@ async def test_unpredictable_generated_cache_overflow_still_fails_explicitly(bri
             return completion()
         return streaming([chunk({"content": "x" * 4000}), chunk(finish="stop")])[0]
 
-    h = await bridge_factory(respond, cache_bytes=3000, cache_policy="replace")
+    h = await bridge_factory(respond, cache_bytes=3000)
     parent = (await h.client.post("/v1/responses", json={"input": "root"})).json()["id"]
     r = await h.client.post(
         "/v1/responses", json={"previous_response_id": parent, "input": "x", "stream": True}

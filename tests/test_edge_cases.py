@@ -23,7 +23,7 @@ async def test_malformed_backend_replies_are_502_not_500(bridge_factory, value):
     h = await bridge_factory(lambda r, b: value)
     response = await h.client.post("/v1/responses", json={"input": "x"})
     assert response.status_code == 502, response.text
-    assert not h.app.state.cache.entries
+    assert not h.app.state.cache.nodes
 
 
 async def test_reused_backend_call_ids_are_normalized_and_extensions_preserved(bridge_factory):

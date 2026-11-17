@@ -46,7 +46,7 @@ async def test_quick_stream_errors_keep_http_status_and_retry_headers(bridge_fac
         assert r.headers["access-control-allow-origin"] == "https://frontend.example"
         assert "retry-after" in r.headers["access-control-expose-headers"].lower()
     assert all(reply.is_closed for reply in replies)
-    assert not h.app.state.cache.entries
+    assert not h.app.state.cache.nodes
 
 
 async def test_string_valued_http_error_keeps_its_message(bridge_factory):
@@ -92,7 +92,7 @@ async def test_errors_after_grace_period_still_use_failed_sse(bridge_factory, ph
             assert received[-1]["type"] == "response.failed"
             assert received[-1]["response"]["error"] == {**detail, "param": None}
             assert received[-1]["response"]["id"] == r.headers["x-request-id"]
-    assert not h.app.state.cache.entries
+    assert not h.app.state.cache.nodes
 
 
 async def test_quick_success_does_not_wait_for_grace_deadline(bridge_factory):
@@ -131,7 +131,7 @@ async def test_openai_sdk_retries_quick_http_failure(bridge_factory):
         stream = await client.responses.create(model="local", input="x", stream=True)
         received = [event async for event in stream]
     assert calls == 2 and received[-1].type == "response.completed"
-    assert len(h.app.state.cache.entries) == 1
+    assert len(h.app.state.cache.nodes) == 1
 
 
 async def test_quick_invalid_stream_type_keeps_502(bridge_factory):
@@ -154,7 +154,7 @@ async def test_disconnect_before_grace_deadline_cancels_upstream_immediately(bri
                 cancelled.set()
         return completion()
 
-    h = await bridge_factory(respond, heartbeat_interval=10, cache_policy="replace")
+    h = await bridge_factory(respond, heartbeat_interval=10)
     parent = (await h.client.post("/v1/responses", json={"input": "root"})).json()["id"]
     async with serve(h.app) as client:
         pending = asyncio.create_task(
@@ -175,7 +175,7 @@ async def test_disconnect_before_grace_deadline_cancels_upstream_immediately(bri
         )
         assert retry.status_code == 200, retry.text
         assert (await client.get("/v1/responses/" + parent)).status_code == 200
-        assert len(h.app.state.cache.entries) == 1
+        assert len(h.app.state.cache.nodes) == 1
 
 
 async def test_disconnect_during_result_preparation_does_not_commit(bridge_factory, monkeypatch):
@@ -204,7 +204,7 @@ async def test_disconnect_during_result_preparation_does_not_commit(bridge_facto
             return streaming([chunk({"content": "hold-result"}), chunk(finish="stop")])[0]
         return completion()
 
-    h = await bridge_factory(respond, cache_policy="replace")
+    h = await bridge_factory(respond)
     monkeypatch.setattr(app_module, "json_bytes", encode)
     parent = (await h.client.post("/v1/responses", json={"input": "root"})).json()["id"]
 
@@ -243,6 +243,6 @@ async def test_disconnect_during_result_preparation_does_not_commit(bridge_facto
                 await asyncio.sleep(0.005)
             assert retry.status_code == 200
             assert (await client.get("/v1/responses/" + parent)).status_code == 200
-            assert list(h.app.state.cache.entries) == [parent]
+            assert list(h.app.state.cache.nodes) == [parent]
     finally:
         release.set()

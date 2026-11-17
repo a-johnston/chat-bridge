@@ -5,18 +5,24 @@ from urllib.parse import urlsplit
 
 @dataclass(frozen=True)
 class Capabilities:
-    images: bool = False
-    video: bool = False
-    files: bool = False
+    """Backend extensions a profile translates for. What the model accepts is the upstream's call.
+
+    tool_media: the backend accepts media parts in tool messages. Otherwise the bridge moves tool
+    result media into a user message after the batch of results.
+    answer_now: the backend serves POST /v1/answer_now.
+    """
+
     tool_media: bool = False
     answer_now: bool = False
 
 
 PROFILES = {
     "generic": Capabilities(),
-    "basalt": Capabilities(images=True, video=True, files=True, tool_media=True, answer_now=True),
-    "ninfer": Capabilities(images=True, video=True),
+    "basalt": Capabilities(tool_media=True, answer_now=True),
+    "ninfer": Capabilities(),
 }
+
+MEDIA_KINDS = ("images", "video", "files")
 
 
 def default_upstream(profile: str) -> str:
@@ -31,9 +37,9 @@ class Settings:
     api_key: str | None = None
     model: str | None = None
     profile: str = "generic"
-    capabilities: Capabilities | None = None
-    cache_policy: str = "lru"
-    cache_entries: int = 256
+    # Media kinds to accept; None forwards all of them and lets the upstream decide.
+    media: tuple[str, ...] | None = None
+    cache_branches: int = 256
     cache_bytes: int = 256 * 1024 * 1024
     max_body_bytes: int = 64 * 1024 * 1024
     max_upstream_bytes: int = 256 * 1024 * 1024
@@ -49,10 +55,13 @@ class Settings:
             raise ValueError(f"unknown profile: {self.profile}")
         if self.upstream_url is None:
             object.__setattr__(self, "upstream_url", default_upstream(self.profile))
-        if self.cache_policy not in ("lru", "replace"):
-            raise ValueError("cache_policy must be lru or replace")
+        if self.media is not None:
+            unknown = set(self.media) - set(MEDIA_KINDS)
+            if unknown:
+                raise ValueError(f"unknown media kind: {', '.join(sorted(unknown))}")
+            object.__setattr__(self, "media", tuple(k for k in MEDIA_KINDS if k in self.media))
         limits = (
-            self.cache_entries,
+            self.cache_branches,
             self.cache_bytes,
             self.max_body_bytes,
             self.max_upstream_bytes,
@@ -106,7 +115,10 @@ class Settings:
 
     @property
     def caps(self):
-        return self.capabilities or PROFILES[self.profile]
+        return PROFILES[self.profile]
+
+    def allows(self, kind):
+        return self.media is None or kind in self.media
 
     def endpoint(self, path):
         return self.upstream_url.rstrip("/") + "/" + path.lstrip("/")

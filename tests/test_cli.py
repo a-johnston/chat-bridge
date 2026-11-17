@@ -45,9 +45,8 @@ def test_help_describes_all_options_and_defaults(cli_help):
         "--model": ("Optional fallback model ID", "None"),
         "--host": ("Listen address", "127.0.0.1"),
         "--port": ("Listen TCP port", "8090"),
-        "--cache-policy": ("stored successor commits", "lru"),
-        "--cache-entries": ("Maximum number of stored response snapshots", "256"),
-        "--cache-mib": ("MiB of serialized snapshots", "256"),
+        "--cache-branches": ("Maximum number of stored conversation branches", "256"),
+        "--cache-mib": ("counting shared conversation prefixes once", "256"),
         "--max-payload-mib": ("wire bytes and decompressed bytes", "64"),
         "--max-upstream-mib": ("entire decoded SSE stream", "256"),
         "--heartbeat-interval": ("typed response.in_progress SSE keep-alives", "15"),
@@ -60,7 +59,7 @@ def test_help_describes_all_options_and_defaults(cli_help):
             "False",
         ),
         "--timeout": ("not a total generation deadline", "600"),
-        "--media": ("None keeps profile defaults", "None"),
+        "--media": ("None forwards all media", "None"),
     }
     assert sections.keys() == expected.keys()
     for option, (description, default) in expected.items():
@@ -159,7 +158,8 @@ def test_cli_wires_exposure_controls_and_disables_proxy_trust(cli_help, monkeypa
     main()
     settings = captured["settings"]
     assert settings.upstream_url == "http://127.0.0.1:8091/v1"
-    assert settings.api_key == "key" and settings.cache_policy == "lru"
+    assert settings.api_key == "key" and settings.cache_branches == 256
+    assert settings.media is None
     assert settings.cors_origins == ("https://a.example", "https://b.example")
     assert settings.allow_remote_media_urls and settings.heartbeat_interval == 10
     assert settings.max_upstream_bytes == 1024 * 1024 * 1024

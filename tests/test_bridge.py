@@ -16,7 +16,7 @@ async def create(h, **body):
 
 
 async def test_chain_instructions_settings_and_session(bridge_factory):
-    h = await bridge_factory(cache_policy="replace")
+    h = await bridge_factory()
     first = await create(h, instructions="First instruction", temperature=0.2)
     second = await create(h, previous_response_id=first["id"], input="Next")
     request, body = h.requests[1]
@@ -31,10 +31,11 @@ async def test_chain_instructions_settings_and_session(bridge_factory):
     assert request.headers["x-client-request-id"] == second["id"]
     assert second["previous_response_id"] == first["id"]
     assert second["usage"]["input_tokens_details"]["cached_tokens"] == 7
-    assert (await h.client.get("/v1/responses/" + first["id"])).status_code == 404
+    assert (await h.client.get("/v1/responses/" + first["id"])).json() == first
     assert (await h.client.get("/v1/responses/" + second["id"])).json() == second
     assert (await h.client.delete("/v1/responses/" + second["id"])).json()["deleted"]
     assert (await h.client.get("/v1/responses/" + second["id"])).status_code == 404
+    assert (await h.client.get("/v1/responses/" + first["id"])).status_code == 200
 
 
 async def test_lru_store_false_and_failure_are_non_destructive(bridge_factory):
@@ -47,12 +48,14 @@ async def test_lru_store_false_and_failure_are_non_destructive(bridge_factory):
             )
         return completion()
 
-    h = await bridge_factory(respond, cache_policy="lru", cache_entries=2)
+    h = await bridge_factory(respond, cache_branches=1)
     a = await create(h)
     b = await create(h, previous_response_id=a["id"])
     assert (await h.client.get("/v1/responses/" + a["id"])).status_code == 200
     c = await create(h, previous_response_id=a["id"])
+    # A second branch from a: the older branch tip goes, the shared parent stays.
     assert (await h.client.get("/v1/responses/" + b["id"])).status_code == 404
+    assert (await h.client.get("/v1/responses/" + a["id"])).status_code == 200
     d = await create(h, previous_response_id=c["id"], store=False)
     assert (await h.client.get("/v1/responses/" + d["id"])).status_code == 404
     fail = True
@@ -78,7 +81,7 @@ async def test_parallel_children_capture_parent_before_eviction(bridge_factory):
             await release.wait()
         return completion()
 
-    h = await bridge_factory(respond, cache_policy="replace")
+    h = await bridge_factory(respond)
     root = await create(h, input="root")
     unrelated = await create(h, input="root")
     a = asyncio.create_task(create(h, previous_response_id=root["id"], input="branch a"))
@@ -86,9 +89,13 @@ async def test_parallel_children_capture_parent_before_eviction(bridge_factory):
     await asyncio.wait_for(arrived.wait(), 2)
     release.set()
     ra, rb = await asyncio.gather(a, b)
-    for rid in (ra["id"], rb["id"], unrelated["id"]):
+    for rid in (root["id"], ra["id"], rb["id"], unrelated["id"]):
         assert (await h.client.get("/v1/responses/" + rid)).status_code == 200
     assert h.requests[2][1]["messages"][:2] == h.requests[3][1]["messages"][:2]
+    cache = h.app.state.cache
+    tips = [cache.nodes[r["id"]] for r in (ra, rb)]
+    assert tips[0].parent is tips[1].parent is cache.nodes[root["id"]]
+    assert cache.branches == 3
 
 
 async def test_media_tool_ids_thinking_and_result_order(bridge_factory):
@@ -230,14 +237,6 @@ async def test_body_and_auth_errors(bridge_factory):
         {"input": None},
         {"input": [None]},
         {"input": [{"role": "tool", "content": "x"}]},
-        {
-            "input": [
-                {
-                    "role": "user",
-                    "content": [{"type": "input_image", "image_url": "https://x/a.png"}],
-                }
-            ]
-        },
         {"tools": [{"type": "web_search"}]},
         {"text": {"verbosity": "low"}},
         {"reasoning": {"summary": "auto"}},

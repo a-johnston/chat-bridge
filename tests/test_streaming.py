@@ -187,7 +187,7 @@ async def test_failed_stream_never_commits(bridge_factory, values):
     es = events(r)
     assert es[-1]["type"] == "response.failed"
     assert es[-1]["response"]["error"]["code"]
-    assert not h.app.state.cache.entries and stream.closed
+    assert not h.app.state.cache.nodes and stream.closed
     assert not any(e["type"] == "response.completed" for e in es)
 
 
@@ -296,7 +296,7 @@ async def test_real_incremental_delivery_and_disconnect(bridge_factory):
             assert e["delta"] == "first" and not release.is_set()
         # Disconnect rather than releasing generation. The upstream must close, without a commit.
         await asyncio.wait_for(closed.wait(), 2)
-        assert not h.app.state.cache.entries
+        assert not h.app.state.cache.nodes
 
 
 async def test_openai_sdk_json_and_stream_parsing(bridge_factory):

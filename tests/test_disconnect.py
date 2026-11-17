@@ -36,7 +36,7 @@ async def test_disconnect_while_waiting_for_backend_cancels_upstream(bridge_fact
         pending.cancel()
         await asyncio.gather(pending, return_exceptions=True)
         await asyncio.wait_for(cancelled.wait(), 2)  # Not left running until the backend ends.
-        assert not h.app.state.cache.entries
+        assert not h.app.state.cache.nodes
         # Cleanup releases the client request ID alias, so a retry can reuse it.
         for _ in range(100):
             retry = await client.post(path, headers=headers, json=body)

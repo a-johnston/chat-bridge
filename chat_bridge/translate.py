@@ -4,6 +4,9 @@ from urllib.parse import urlsplit
 
 from .errors import APIError, unsupported
 
+MEDIA_KIND = {"input_image": "images", "input_video": "video", "input_file": "files"}
+MOVED_MEDIA_NOTE = "[Media from this tool result is attached in the next user message.]"
+
 
 def object_value(value, param):
     if not isinstance(value, dict):
@@ -42,7 +45,8 @@ def source(value, param):
     unsupported("Media must use a data: or HTTP(S) URL; local paths/file: URLs are refused.", param)
 
 
-def content(value, caps, param, tool=False):
+def content(value, media, param):
+    """Translate content parts. `media` limits the accepted media kinds; None accepts all."""
     if isinstance(value, str):
         return value
     parts = []
@@ -58,11 +62,9 @@ def content(value, caps, param, tool=False):
             fields(part, {"type", "refusal"}, p)
             parts.append({"type": "text", "text": string(part.get("refusal"), p + ".refusal")})
             continue
-        if tool and not caps.tool_media:
-            unsupported("This backend profile does not support media in tool results.", p)
+        if kind in MEDIA_KIND and media is not None and MEDIA_KIND[kind] not in media:
+            unsupported(f"This bridge does not accept {MEDIA_KIND[kind]} (--media).", p)
         if kind == "input_image":
-            if not caps.images:
-                unsupported("Enable an image-capable backend profile.", p)
             fields(part, {"type", "image_url", "detail", "file_id"}, p)
             if part.get("file_id") is not None:
                 unsupported("No Files API; send image_url instead of file_id.", p + ".file_id")
@@ -73,15 +75,11 @@ def content(value, caps, param, tool=False):
                 image["detail"] = part["detail"]
             parts.append({"type": "image_url", "image_url": image})
         elif kind == "input_video":
-            if not caps.video:
-                unsupported("This backend profile does not support video.", p)
             fields(part, {"type", "video_url", "fps", "max_frames"}, p)
             video = {"url": source(part.get("video_url"), p + ".video_url")}
             video.update({k: part[k] for k in ("fps", "max_frames") if k in part})
             parts.append({"type": "video_url", "video_url": video})
         elif kind == "input_file":
-            if not caps.files:
-                unsupported("This backend profile does not support documents.", p)
             fields(part, {"type", "filename", "file_data", "file_url", "file_id", "pages"}, p)
             if part.get("file_id") is not None:
                 unsupported("No Files API; send file_data or file_url.", p + ".file_id")
@@ -104,11 +102,21 @@ def content(value, caps, param, tool=False):
     return parts
 
 
-def input_messages(items, caps):
+def input_messages(items, *, tool_media=False, media=None):
+    """Translate Responses input items into Chat Completions messages.
+
+    Without tool_media, media in tool results moves into one user message after the batch of
+    results, since standard Chat Completions tool messages hold text only.
+    """
     if isinstance(items, str):
         return [{"role": "user", "content": items}]
-    messages, thinking = [], []
+    messages, thinking, moved = [], [], []
     current = None
+
+    def flush_moved():
+        if moved:
+            messages.append({"role": "user", "content": moved.copy()})
+            moved.clear()
 
     def turn():
         nonlocal current
@@ -124,6 +132,8 @@ def input_messages(items, caps):
         item = object_value(raw, p)
         kind = item.get("type", "message" if "role" in item else None)
         common = {"type", "id", "status"}
+        if kind != "function_call_output":
+            flush_moved()
         if kind == "message":
             fields(item, common | {"role", "content", "reasoning_content"}, p)
             role = item.get("role")
@@ -131,7 +141,7 @@ def input_messages(items, caps):
                 raise APIError("Invalid message role.", p + ".role")
             if thinking and role != "assistant":
                 raise APIError("Reasoning must precede its assistant message or function call.", p)
-            value = content(item.get("content"), caps, p + ".content")
+            value = content(item.get("content"), media, p + ".content")
             if role == "assistant":
                 current = turn()
                 current["content"] = value
@@ -171,16 +181,18 @@ def input_messages(items, caps):
             fields(item, common | {"call_id", "output"}, p)
             if thinking:
                 raise APIError("Reasoning must precede an assistant turn, not a tool result.", p)
-            messages.append(
-                {
-                    "role": "tool",
-                    "tool_call_id": string(item.get("call_id"), p + ".call_id", True),
-                    "content": content(item.get("output"), caps, p + ".output", tool=True),
-                }
-            )
+            call_id = string(item.get("call_id"), p + ".call_id", True)
+            output = content(item.get("output"), media, p + ".output")
+            if isinstance(output, list) and not tool_media:
+                text = "".join(part["text"] for part in output if part["type"] == "text")
+                moved.append({"type": "text", "text": f"Media from tool call {call_id}:"})
+                moved.extend(part for part in output if part["type"] != "text")
+                output = text + "\n\n" + MOVED_MEDIA_NOTE if text else MOVED_MEDIA_NOTE
+            messages.append({"role": "tool", "tool_call_id": call_id, "content": output})
             current = None
         else:
             unsupported(f"Unsupported input item type: {kind!r}.", p + ".type")
+    flush_moved()
     if thinking:
         turn()
     return messages
