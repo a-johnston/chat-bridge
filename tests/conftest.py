@@ -42,7 +42,7 @@ class Harness:
 async def bridge_factory():
     async with AsyncExitStack() as stack:
 
-        async def factory(responder=None, **settings):
+        async def factory(responder=None, *, router=None, **settings):
             captured = []
             starting = True
 
@@ -66,7 +66,9 @@ async def bridge_factory():
                 )
             )
             app = create_app(
-                Settings(upstream_url="http://backend/v1", model="local", **settings), upstream
+                Settings(upstream_url="http://backend/v1", model="local", **settings),
+                upstream,
+                router=router,
             )
             await stack.enter_async_context(app.router.lifespan_context(app))
             starting = False

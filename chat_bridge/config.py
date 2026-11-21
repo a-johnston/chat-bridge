@@ -2,25 +2,7 @@ import math
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 
-
-@dataclass(frozen=True)
-class Capabilities:
-    """Backend extensions a profile translates for. What the model accepts is the upstream's call.
-
-    tool_media: the backend accepts media parts in tool messages. Otherwise the bridge moves tool
-    result media into a user message after the batch of results.
-    answer_now: the backend serves POST /v1/answer_now.
-    """
-
-    tool_media: bool = False
-    answer_now: bool = False
-
-
-PROFILES = {
-    "generic": Capabilities(),
-    "basalt": Capabilities(tool_media=True, answer_now=True),
-    "ninfer": Capabilities(),
-}
+PROFILES = ("generic", "basalt", "ninfer")
 
 MEDIA_KINDS = ("images", "video", "files")
 
@@ -114,18 +96,8 @@ class Settings:
         origins = ["*"] if "*" in origins else origins
         object.__setattr__(self, "cors_origins", tuple(dict.fromkeys(origins)))
 
-    @property
-    def caps(self):
-        return PROFILES[self.profile]
-
     def allows(self, kind):
         return self.media is None or kind in self.media
 
     def endpoint(self, path):
         return self.upstream_url.rstrip("/") + "/" + path.lstrip("/")
-
-    def root_endpoint(self, path):
-        base = self.upstream_url.rstrip("/")
-        if base.endswith("/v1"):
-            base = base[:-3]
-        return base + "/" + path.lstrip("/")

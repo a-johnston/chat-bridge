@@ -136,6 +136,16 @@ others continue from makes it unavailable but keeps its messages for them.
 - WebSocket transport, and compressed responses.
 - Durable storage of responses.
 
+## Embedding with an upstream router
+
+`create_app(settings, *, router=...)` accepts a `chat_bridge.routing.Router`. The CLI uses a `StaticRouter` around one HTTP handler; it doesn't load plugins or manage backend processes. An embedding application can instead supply three operations:
+
+- `list_models(fetch)` returns the OpenAI model-list object. It can return a local catalog without starting a backend, or `await fetch(target, url)` for a bounded, authenticated upstream GET.
+- `acquire(public_model)` is an async context manager. Yield a handler such as `http_upstream("basalt", base_url, model=native_id)` or `http_upstream("generic", base_url)`. The lease covers translation and the entire response stream. The bridge uses the public ID in replies and stored chains. Static Chat Completions remain a pass-through when no alias is configured.
+- `inspect()` pins the same active handler instance, or yields `None`. It must not activate a backend. `/props`, `/v1/status`, and `/v1/answer_now` use it. When idle, status is `idle` and props has no profile. With an injected router, interrupts require a matching live Responses request on that handler.
+
+The host owns router startup and shutdown. Put upstream credentials on individual handlers; bridge authentication, media policy, cache and byte limits still come from `Settings`. Serve one worker and use `proxy_headers=False` with uvicorn, as in the CLI.
+
 ## Development
 
 ```sh

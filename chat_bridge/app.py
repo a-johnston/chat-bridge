@@ -19,10 +19,12 @@ from .config import MEDIA_KINDS, Settings
 from .encoding import chat_payload, extended_size, json_bytes
 from .errors import APIError, unsupported, upstream_error
 from .output import Assembler, new_id
+from .routing import Router, StaticRouter, http_upstream
 from .security import AccessControl, validate_media_urls
 from .translate import input_messages, request_options, string, validate_tool_history
 from .upstream import (
     chat_events,
+    client_disconnected,
     parse_json,
     read_limited,
     unless_disconnected,
@@ -50,13 +52,28 @@ def sse(event):
     ).encode()
 
 
-def create_app(settings: Settings | None = None, upstream_client: httpx.AsyncClient | None = None):
+def create_app(
+    settings: Settings | None = None,
+    upstream_client: httpx.AsyncClient | None = None,
+    *,
+    router: Router | None = None,
+):
     settings = settings or Settings()
+    static = router is None
+    if router is None:
+        router = StaticRouter(
+            http_upstream(
+                settings.profile, settings.upstream_url, api_key=settings.upstream_api_key
+            )
+        )
     cache = ResponseCache(settings.cache_branches, settings.cache_bytes)
     # Client-chosen IDs are live aliases; the upstream always receives our response ID.
     aliases = {}
+    live = {}
 
     async def check_upstream_reachability(client):
+        if not static:
+            return
         headers = {"x-forwarded-for": "unknown"}
         if settings.upstream_api_key:
             headers["authorization"] = "Bearer " + settings.upstream_api_key
@@ -103,7 +120,7 @@ def create_app(settings: Settings | None = None, upstream_client: httpx.AsyncCli
                 await check_upstream_reachability(client)
                 yield
 
-    def upstream_headers(request):
+    def upstream_headers(request, target):
         # Always mark the hop as proxied, even for a local client. Never let an upstream
         # mistake the bridge's loopback connection for direct local access. Do not trust
         # or reflect a client-supplied forwarding chain.
@@ -111,16 +128,14 @@ def create_app(settings: Settings | None = None, upstream_client: httpx.AsyncCli
             "content-type": "application/json",
             "x-forwarded-for": request.client.host if request.client else "unknown",
         }
-        if settings.upstream_api_key:
-            headers["authorization"] = "Bearer " + settings.upstream_api_key
+        if target.api_key:
+            headers["authorization"] = "Bearer " + target.api_key
         return headers
 
     async def open_upstream(request, url, payload=None, headers=None, method="POST", content=None):
         client = request.app.state.client
         body = {"json": payload} if content is None else {"content": content}
-        built = client.build_request(
-            method, url, **body, headers=headers or upstream_headers(request)
-        )
+        built = client.build_request(method, url, **body, headers=headers)
         try:
             return await client.send(built, stream=True)
         except httpx.TimeoutException:
@@ -147,6 +162,37 @@ def create_app(settings: Settings | None = None, upstream_client: httpx.AsyncCli
             error.headers["retry-after"] = response.headers["retry-after"]
         raise error
 
+    def leased(lease, handle, consumed_request=None):
+        # The ASGI call includes streaming the body, not just obtaining its headers.
+        async def send_response(scope, receive, send):
+            async def run(watcher=None):
+                async with lease as target:
+                    if watcher is not None:
+                        watcher.cancel()
+                        await asyncio.gather(watcher, return_exceptions=True)
+                    response = await handle(target)
+                    await response(scope, receive, send)
+
+            if static or consumed_request is None:
+                return await run()
+            with anyio.CancelScope() as loading:
+
+                async def watch():
+                    await client_disconnected(consumed_request)
+                    loading.cancel()
+
+                watcher = asyncio.create_task(watch())
+                try:
+                    await run(watcher)
+                finally:
+                    watcher.cancel()
+                    with anyio.CancelScope(shield=True):
+                        await asyncio.gather(watcher, return_exceptions=True)
+            if loading.cancel_called:
+                raise APIError("Client disconnected during model selection.", status=499)
+
+        return send_response
+
     async def chat_completions(request: Request):
         # No Responses translation, model fallback, aliases, or cache access.
         payload = await json_body(request, settings.max_body_bytes)
@@ -159,7 +205,23 @@ def create_app(settings: Settings | None = None, upstream_client: httpx.AsyncCli
                 if isinstance(content, list) and any(not isinstance(p, dict) for p in content):
                     raise APIError("Message content parts must be objects.", "messages")
             validate_media_urls(messages)
-        headers = upstream_headers(request)
+        model = payload.get("model")
+        return leased(
+            router.acquire(model), lambda target: forward_chat(request, payload, target), request
+        )
+
+    async def forward_chat(request, payload, target):
+        public_model = payload.get("model")
+        aliased = target.model is not None and public_model != target.model
+        if aliased:
+            payload["model"] = target.model
+
+        def public_reply(value):
+            if isinstance(value, dict) and "model" in value:
+                value["model"] = public_model
+            return json_bytes(value)
+
+        headers = upstream_headers(request, target)
         for name in (*SESSION_HEADERS, "x-client-request-id"):
             if name in request.headers:
                 headers[name] = request.headers[name]
@@ -171,7 +233,7 @@ def create_app(settings: Settings | None = None, upstream_client: httpx.AsyncCli
             # where StreamingResponse itself stops on disconnect.
             nonlocal upstream
             upstream = await open_upstream(
-                request, settings.endpoint("chat/completions"), headers=headers, content=body
+                request, target.endpoint("chat/completions"), headers=headers, content=body
             )
             content_type = upstream.headers.get("content-type", "").split(";")[0].strip()
             if content_type == "text/event-stream":
@@ -197,12 +259,19 @@ def create_app(settings: Settings | None = None, upstream_client: httpx.AsyncCli
             if name in upstream.headers
         }
         if data is not None:
+            if aliased and upstream.is_success:
+                data = await anyio.to_thread.run_sync(lambda: public_reply(parse_json(data)))
             return Response(data, status_code=upstream.status_code, headers=response_headers)
         # As for Responses SSE: keep caches and reverse proxies (e.g. nginx) from buffering.
         response_headers.update({"cache-control": "no-cache", "x-accel-buffering": "no"})
 
         async def chunks():
             try:
+                if aliased and upstream.is_success:
+                    async for event in chat_events(upstream, settings.max_upstream_bytes):
+                        yield b"data: " + public_reply(event) + b"\n\n"
+                    yield b"data: [DONE]\n\n"
+                    return
                 size = 0
                 async for chunk in upstream.aiter_bytes():
                     size += len(chunk)
@@ -227,17 +296,22 @@ def create_app(settings: Settings | None = None, upstream_client: httpx.AsyncCli
         string(model, "model", True)
         if parent and model != parent.model:
             raise APIError("Cannot change models within a stored response chain.", "model")
+        return leased(
+            router.acquire(model),
+            lambda target: respond(request, req, parent, model, target),
+            request,
+        )
+
+    async def respond(request, req, parent, model, target):
         stream = req.get("stream", False)
-        payload = request_options(req, model, stream)
+        payload = request_options(req, target.model or model, stream)
         if "input" not in req and parent is None:
             raise APIError("input is required.", "input", "missing_required_parameter")
         # A new list over shared message dicts: nothing below mutates a message, only the list.
         history = parent.history() if parent else []
         prefix = len(history)
         history.extend(
-            input_messages(
-                req.get("input", []), tool_media=settings.caps.tool_media, media=settings.media
-            )
+            input_messages(req.get("input", []), tool_media=target.tool_media, media=settings.media)
         )
         validate_tool_history(history)
         if request.state.remote_reason and not settings.allow_remote_media_urls:
@@ -259,7 +333,7 @@ def create_app(settings: Settings | None = None, upstream_client: httpx.AsyncCli
         )
         if req.get("store", True):
             cache.check_fits(parent, history_size)
-        headers = upstream_headers(request)
+        headers = upstream_headers(request, target)
         headers["x-session-id"] = session
         rid = new_id("resp")
         headers["x-client-request-id"] = rid
@@ -274,7 +348,10 @@ def create_app(settings: Settings | None = None, upstream_client: httpx.AsyncCli
         used_ids = {c["id"] for m in history for c in m.get("tool_calls", [])}
         assembler = Assembler(rid, model, req, reserved_call_ids=used_ids)
 
+        live[rid] = (session, target)
+
         def release():
+            live.pop(rid, None)
             if alias and aliases.get(alias) == rid:
                 del aliases[alias]
 
@@ -335,7 +412,7 @@ def create_app(settings: Settings | None = None, upstream_client: httpx.AsyncCli
             async def complete():
                 nonlocal upstream
                 upstream = await open_upstream(
-                    request, settings.endpoint("chat/completions"), headers=headers, content=body
+                    request, target.endpoint("chat/completions"), headers=headers, content=body
                 )
                 await check_upstream(upstream)
                 return await read_limited(upstream, settings.max_upstream_bytes)
@@ -352,7 +429,7 @@ def create_app(settings: Settings | None = None, upstream_client: httpx.AsyncCli
         async def prepare_upstream():
             nonlocal upstream
             upstream = await open_upstream(
-                request, settings.endpoint("chat/completions"), headers=headers, content=body
+                request, target.endpoint("chat/completions"), headers=headers, content=body
             )
             await check_upstream(upstream)
             content_type = upstream.headers.get("content-type", "").split(";")[0].strip()
@@ -435,7 +512,10 @@ def create_app(settings: Settings | None = None, upstream_client: httpx.AsyncCli
         return JSONResponse(node.response)
 
     async def answer_now(request):
-        if not settings.caps.answer_now:
+        return leased(router.inspect(), lambda target: interrupt(request, target))
+
+    async def interrupt(request, target):
+        if target is None or target.interrupt is None:
             unsupported(
                 "answer_now requires a supporting backend (e.g. --profile basalt).", "answer_now"
             )
@@ -443,7 +523,6 @@ def create_app(settings: Settings | None = None, upstream_client: httpx.AsyncCli
         if body.keys() - {"request_id", "response_id", "session_id"}:
             raise APIError("Expected request_id, response_id, or session_id.")
         rid = body.get("response_id", body.get("request_id"))
-        headers = upstream_headers(request)
         if rid is not None:
             string(rid, "request_id", True)
             payload = {"request_id": aliases.get(rid, rid)}
@@ -453,26 +532,32 @@ def create_app(settings: Settings | None = None, upstream_client: httpx.AsyncCli
                 body.get("session_id"),
             )
             payload = {"session_id": string(session, "session_id", True)}
-        response = await open_upstream(request, settings.endpoint("answer_now"), payload, headers)
-        try:
-            await check_upstream(response)
-            result = parse_json(await read_limited(response, settings.max_upstream_bytes))
-            if not isinstance(result, dict):
-                raise APIError(
-                    "Invalid backend answer_now response.",
-                    code="invalid_upstream_response",
-                    status=502,
-                )
+        if not static:
             if rid is not None:
-                result["upstream_request_id"] = result.get("request_id")
-                result["request_id"] = aliases.get(rid, rid)
-            return JSONResponse(result)
-        finally:
-            await response.aclose()
+                entry = live.get(payload["request_id"])
+                matched = entry is not None and entry[1] is target
+            else:
+                matched = any(s == session and t is target for s, t in live.values())
+            if not matched:
+                raise APIError("No matching live response on this backend.", status=404)
+        result = await target.interrupt(
+            lambda url, data: fetch(request, target, url, method="POST", payload=data), payload
+        )
+        if rid is not None:
+            result["upstream_request_id"] = result.get("request_id")
+            result["request_id"] = payload["request_id"]
+        return JSONResponse(result)
 
     async def status(request):
-        url = httpx.URL(settings.endpoint("status")).copy_with(query=request.scope["query_string"])
-        response = await open_upstream(request, url, method="GET")
+        return leased(router.inspect(), lambda target: upstream_status(request, target))
+
+    async def upstream_status(request, target):
+        if target is None:
+            return JSONResponse({"status": "idle"})
+        url = httpx.URL(target.endpoint("status")).copy_with(query=request.scope["query_string"])
+        response = await open_upstream(
+            request, url, headers=upstream_headers(request, target), method="GET"
+        )
         try:
             # Preserve backend readiness/error statuses and native payloads without translation.
             data = await read_limited(response, settings.max_upstream_bytes)
@@ -485,53 +570,37 @@ def create_app(settings: Settings | None = None, upstream_client: httpx.AsyncCli
         finally:
             await response.aclose()
 
-    async def models(request):
-        response = await open_upstream(request, settings.endpoint("models"), method="GET")
+    async def fetch(request, target, url, *, method="GET", payload=None):
+        response = await open_upstream(
+            request, url, payload, headers=upstream_headers(request, target), method=method
+        )
         try:
             await check_upstream(response)
-            return JSONResponse(
-                parse_json(await read_limited(response, settings.max_upstream_bytes))
-            )
+            return parse_json(await read_limited(response, settings.max_upstream_bytes))
         finally:
             await response.aclose()
 
+    async def models(request):
+        return JSONResponse(
+            await router.list_models(lambda target, url: fetch(request, target, url))
+        )
+
     async def props(request):
-        caps = settings.caps
+        return leased(router.inspect(), lambda target: properties(request, target))
+
+    async def properties(request, target):
         media = [k for k in MEDIA_KINDS if settings.allows(k)]
-        native = {}
-        if settings.profile == "basalt":
-            response = await open_upstream(request, settings.root_endpoint("props"), method="GET")
-            try:
-                await check_upstream(response)
-                native = parse_json(await read_limited(response, settings.max_upstream_bytes))
-                if not isinstance(native, dict):
-                    raise APIError(
-                        "Invalid backend props response.",
-                        code="invalid_upstream_response",
-                        status=502,
-                    )
-            finally:
-                await response.aclose()
-            if isinstance(native.get("basalt"), dict):
-                enabled = {"compressed_requests", "logprobs"}
-                enabled.update(
-                    k
-                    for k, flag in (
-                        ("answer_now", caps.answer_now),
-                        ("documents", settings.allows("files")),
-                        ("video", settings.allows("video")),
-                    )
-                    if flag
-                )
-                native["basalt"]["capabilities"] = [
-                    c for c in native["basalt"].get("capabilities", []) if c in enabled
-                ]
+        native = (
+            await target.properties(lambda url: fetch(request, target, url), settings)
+            if target
+            else {}
+        )
         return JSONResponse(
             {
                 **native,
                 "bridge": {
                     "version": "0.1.0",
-                    "profile": settings.profile,
+                    "profile": target.name if target else None,
                     "capabilities": [
                         "previous_response_id",
                         "compressed_requests",
@@ -540,9 +609,11 @@ def create_app(settings: Settings | None = None, upstream_client: httpx.AsyncCli
                         # Media the bridge forwards; whether the model accepts it is the upstream's.
                         *media,
                         *(["tool_media"] if media else []),
-                        *(["answer_now"] if caps.answer_now else []),
+                        *(["answer_now"] if target and target.interrupt is not None else []),
                     ],
-                    "tool_media": "tool_message" if caps.tool_media else "user_message",
+                    "tool_media": "tool_message"
+                    if target and target.tool_media
+                    else "user_message",
                     "content_encodings": ["identity", "gzip", "zstd"],
                     "cache": {
                         "max_branches": settings.cache_branches,
