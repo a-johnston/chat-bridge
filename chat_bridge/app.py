@@ -21,7 +21,15 @@ from .errors import APIError, unsupported, upstream_error
 from .output import Assembler, new_id
 from .routing import Router, StaticRouter, http_upstream
 from .security import AccessControl, validate_media_urls
-from .translate import input_messages, request_options, string, validate_tool_history
+from .translate import (
+    effort_fields,
+    input_messages,
+    merge_fields,
+    request_options,
+    requested_effort,
+    string,
+    validate_tool_history,
+)
 from .upstream import (
     chat_events,
     client_disconnected,
@@ -193,8 +201,13 @@ def create_app(
 
         return send_response
 
+    def model_reasoning(model):
+        lookup = getattr(router, "reasoning", None)
+        return lookup(model) if lookup is not None else None
+
     async def chat_completions(request: Request):
-        # No Responses translation, model fallback, aliases, or cache access.
+        # No Responses translation, model fallback, or cache access. A router's reasoning
+        # levels replace reasoning_effort before acquire, so a bad effort never starts a backend.
         payload = await json_body(request, settings.max_body_bytes)
         if request.state.remote_reason and not settings.allow_remote_media_urls:
             messages = payload.get("messages", [])
@@ -206,6 +219,12 @@ def create_app(
                     raise APIError("Message content parts must be objects.", "messages")
             validate_media_urls(messages)
         model = payload.get("model")
+        if (reasoning := model_reasoning(model)) is not None:
+            effort = payload.pop("reasoning_effort", None)
+            if effort is not None:
+                string(effort, "reasoning_effort", True)
+            native, _ = effort_fields(reasoning, model, effort, "reasoning_effort")
+            merge_fields(payload, native, "", "This field is set by reasoning_effort; remove it.")
         return leased(
             router.acquire(model), lambda target: forward_chat(request, payload, target), request
         )
@@ -296,17 +315,25 @@ def create_app(
         string(model, "model", True)
         if parent and model != parent.model:
             raise APIError("Cannot change models within a stored response chain.", "model")
+        # Validate the options before acquire: a bad request must not start or switch a backend.
+        native = None
+        if (reasoning := model_reasoning(model)) is not None:
+            native, level = effort_fields(
+                reasoning, model, requested_effort(req), "reasoning.effort"
+            )
+            req = {**req, "reasoning": {"effort": level}}  # the response reports the level used
+        payload = request_options(req, model, req.get("stream", False), native)
+        if "input" not in req and parent is None:
+            raise APIError("input is required.", "input", "missing_required_parameter")
         return leased(
             router.acquire(model),
-            lambda target: respond(request, req, parent, model, target),
+            lambda target: respond(request, req, parent, model, target, payload),
             request,
         )
 
-    async def respond(request, req, parent, model, target):
+    async def respond(request, req, parent, model, target, payload):
         stream = req.get("stream", False)
-        payload = request_options(req, target.model or model, stream)
-        if "input" not in req and parent is None:
-            raise APIError("input is required.", "input", "missing_required_parameter")
+        payload["model"] = target.model or model
         # A new list over shared message dicts: nothing below mutates a message, only the list.
         history = parent.history() if parent else []
         prefix = len(history)

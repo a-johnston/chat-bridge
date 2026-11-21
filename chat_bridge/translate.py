@@ -266,8 +266,71 @@ REQUEST_FIELDS = {
     "prompt_cache_key",
 }
 
+# Upstream fields the bridge always sets itself.
+MANAGED_FIELDS = frozenset(
+    {
+        "model",
+        "messages",
+        "stream",
+        "stream_options",
+        "n",
+        "tools",
+        "tool_choice",
+        "max_tokens",
+        "max_completion_tokens",
+    }
+)
+# Upstream fields translated from Responses options that the client names.
+TRANSLATED_FIELDS = frozenset(
+    {
+        "temperature",
+        "top_p",
+        "parallel_tool_calls",
+        "reasoning_effort",
+        "response_format",
+        "logprobs",
+        "top_logprobs",
+    }
+)
 
-def request_options(req, model, stream):
+
+def requested_effort(req):
+    """The Responses request's reasoning.effort, or None if it names none."""
+    if "reasoning" not in req:
+        return None
+    reasoning = object_value(req["reasoning"], "reasoning")
+    fields(reasoning, {"effort"}, "reasoning")
+    if "effort" not in reasoning:
+        return None
+    return string(reasoning["effort"], "reasoning.effort", True)
+
+
+def effort_fields(reasoning, model, effort, param):
+    """A router's native fields for the requested effort, or its default when none is named."""
+    level = reasoning.default if effort is None else effort
+    if level not in reasoning.levels:
+        raise APIError(
+            f"Model {model} supports reasoning efforts: {', '.join(reasoning.levels)}.",
+            param,
+            "unsupported_value",
+        )
+    return reasoning.levels[level], level  # shared: callers copy before changing it
+
+
+def merge_fields(target, extra, param, message):
+    """Add extra's fields to target in place. Objects merge by key; any other repeat is a 400."""
+    for key, value in extra.items():
+        p = f"{param}.{key}" if param else key
+        if key not in target:
+            target[key] = copy.deepcopy(value)
+        elif isinstance(target[key], dict) and isinstance(value, dict):
+            merge_fields(target[key], value, p, message)
+        else:
+            raise APIError(message, p)
+
+
+def request_options(req, model, stream, reasoning_fields=None):
+    """Upstream Chat Completions options; a router's reasoning_fields replace reasoning_effort."""
     fields(req, REQUEST_FIELDS, "")
     for key in ("stream", "store", "parallel_tool_calls", "background", "logprobs"):
         if key in req and type(req[key]) is not bool:
@@ -291,11 +354,10 @@ def request_options(req, model, stream):
         if type(value) is not int or value <= 0:
             raise APIError("Expected a positive integer.", "max_output_tokens")
         out["max_tokens"] = value
-    if "reasoning" in req:
-        reasoning = object_value(req["reasoning"], "reasoning")
-        fields(reasoning, {"effort"}, "reasoning")
-        if "effort" in reasoning:
-            out["reasoning_effort"] = string(reasoning["effort"], "reasoning.effort", True)
+    effort = requested_effort(req)
+    native = copy.deepcopy(reasoning_fields) if reasoning_fields is not None else {}
+    if reasoning_fields is None and effort is not None:
+        out["reasoning_effort"] = effort
     if "text" in req:
         text = object_value(req["text"], "text")
         fields(text, {"format"}, "text")
@@ -347,23 +409,20 @@ def request_options(req, model, stream):
     if want_lp:
         out.update(logprobs=True, top_logprobs=top)
     extras = object_value(req.get("backend_options", {}), "backend_options")
-    protected = {
-        "model",
-        "messages",
-        "stream",
-        "stream_options",
-        "n",
-        "tools",
-        "tool_choice",
-        "max_tokens",
-        "max_completion_tokens",
-    }
     for key in extras:
-        if key in protected or key in out:
+        if key in MANAGED_FIELDS or key in out:
             raise APIError(
                 "backend_options cannot override bridge-managed fields.", "backend_options." + key
             )
-    out.update(copy.deepcopy(extras))
+    # Reasoning keeps levels off managed and translated fields, so a level's field can
+    # only meet backend_options, where objects such as chat_template_kwargs merge by key.
+    out.update(native)
+    merge_fields(
+        out,
+        extras,
+        "backend_options",
+        "backend_options cannot override fields set by reasoning.effort.",
+    )
     if stream:
         out["stream_options"] = {"include_usage": True}
     return out

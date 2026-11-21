@@ -1,10 +1,40 @@
 """Request-scoped upstream selection for applications embedding chat-bridge."""
 
+import json
+from collections.abc import Mapping
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass
-from typing import Protocol
+from typing import Any, Protocol
 
 from .errors import APIError
+from .translate import MANAGED_FIELDS, TRANSLATED_FIELDS
+
+# A level's fields may set reasoning_effort: it replaces the client's.
+RESERVED_FIELDS = MANAGED_FIELDS | (TRANSLATED_FIELDS - {"reasoning_effort"})
+
+
+@dataclass(frozen=True)
+class Reasoning:
+    """A model's reasoning efforts: the native Chat Completions fields each level adds to an
+    upstream request, and the level used when a request names none."""
+
+    levels: Mapping[str, Mapping[str, Any]]
+    default: str
+
+    def __post_init__(self):
+        if not self.levels or not all(isinstance(k, str) and k for k in self.levels):
+            raise ValueError("reasoning levels need nonempty names")
+        if self.default not in self.levels:
+            raise ValueError(f"default reasoning effort {self.default!r} is not a level")
+        for name, native in self.levels.items():
+            if not isinstance(native, Mapping):
+                raise ValueError(f"reasoning level {name!r} must be an object")
+            if reserved := sorted(native.keys() & RESERVED_FIELDS):
+                raise ValueError(f"reasoning level {name!r} cannot set {reserved[0]}")
+            try:
+                json.dumps(native, allow_nan=False)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"reasoning level {name!r} must hold JSON values") from exc
 
 
 @dataclass(frozen=True)
@@ -67,6 +97,11 @@ class Router(Protocol):
         """Pin an already active target without starting or switching one."""
         ...
 
+    def reasoning(self, model: str | None) -> Reasoning | None:
+        """Optional: the model's reasoning efforts, or None to forward the client's effort
+        unchanged. Called before acquire, so it must not activate a backend."""
+        ...
+
 
 class StaticRouter:
     def __init__(self, target):
@@ -74,6 +109,9 @@ class StaticRouter:
 
     async def list_models(self, fetch):
         return await fetch(self.target, self.target.endpoint("models"))
+
+    def reasoning(self, model):
+        return None
 
     @asynccontextmanager
     async def acquire(self, model):
