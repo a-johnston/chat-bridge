@@ -79,6 +79,15 @@ async def test_local_native_clients_work_and_every_upstream_hop_is_marked(bridge
     assert r.status_code == 403
 
 
+@pytest.mark.parametrize("path", ["/v1/chat/completions", "/v1/responses"])
+async def test_keyless_bridge_ignores_client_placeholder_key(bridge_factory, path):
+    # Clients such as pi send a placeholder bearer token even when the server has no key.
+    h = await bridge_factory()
+    r = await h.client.post(path, json={"input": "x"}, headers={"authorization": "Bearer local"})
+    assert r.status_code == 200, r.text
+    assert "authorization" not in h.requests[0][0].headers
+
+
 async def test_key_is_required_even_for_funnel_loopback_and_not_forwarded(bridge_factory):
     h = await bridge_factory(api_key="key", upstream_api_key="native-key")
     for extra in ({}, {"authorization": "Bearer wrong"}):
