@@ -1,7 +1,6 @@
 # chat-bridge
 
-A small adapter that serves the OpenAI Responses API on top of a Chat Completions server. This allows clients to use
-the stateful api with minimal/simple model servers.
+A small adapter that serves the stateful OpenAI Responses API on top of a stateless Chat Completions server. Stateless API calls are passed through.
 
 ## Quick start
 
@@ -31,27 +30,35 @@ CLI options override environment variables, which override the defaults below.
 | `--timeout SECONDS` | `600` | Upstream timeout per connect/read/write operation, not per generation. |
 | `--heartbeat-interval SECONDS` | `15` | Interval between `response.in_progress` keep-alives on Responses streams. |
 | `--api-key KEY` | none | Bridge API key that clients must send as a bearer token. Env: `CHAT_BRIDGE_API_KEY`. |
-| `--generate-api-key [LENGTH]` | off | Generate print, and use an API key of `LENGTH` lowercase letters and digits (default 16) for this run.  |
+| `--generate-api-key [LENGTH]` | off | Generate, print, and use an API key of `LENGTH` lowercase letters and digits (default 16) for this run. |
+| `--keystore [PATH]` | off | Require [managed keys](#managed-guest-keys) from a local SQLite database. Env: `CHAT_BRIDGE_KEYSTORE`. |
 | `--allow-unauthenticated` | off | Accept requests from any client without an API key.  |
 | `--cors-origin ORIGIN` | none | Browser origin to allow, such as `https://chat.example.com`, or `*` for any. Repeatable. Requires an API key or `--allow-unauthenticated`. |
 | `--allow-remote-media-urls` | off | Let remote clients send HTTP(S) media URLs instead of inline `data:` URLs. See [Security](#security). |
 | `--media LIST` | all | Accept only these media kinds, a comma-separated subset of `images,video,files`. `''` disables all media. |
 
-`--api-key`, `--generate-api-key`, and `--allow-unauthenticated` can't be combined and they each override
-`CHAT_BRIDGE_API_KEY`. To send a bearer token to the upstream, set `CHAT_BRIDGE_UPSTREAM_API_KEY`. Client
-`Authorization` headers are never forwarded.
+`--api-key`, `--generate-api-key`, `--keystore`, and `--allow-unauthenticated` are mutually exclusive. Each overrides the environment's choice of authentication mode. Without one of those CLI options, `CHAT_BRIDGE_KEYSTORE` takes precedence over `CHAT_BRIDGE_API_KEY`. To send a bearer token to the upstream, set `CHAT_BRIDGE_UPSTREAM_API_KEY`. Client `Authorization` headers are never forwarded.
+
+## Managed guest keys
+
+The `keys` CLI works whether or not the bridge is running. It defaults to `~/.local/state/chat-bridge/keys.db` and respects `$XDG_STATE_HOME`. Use `CHAT_BRIDGE_KEYSTORE` to select a different path for both the CLI and the server, or use `chat-bridge keys --keystore PATH …` and `chat-bridge --keystore PATH` explicitly.
+
+```sh
+chat-bridge --keystore ..
+
+# --ttl is required and supports s, m, h, and d up to 365d.
+chat-bridge keys add --ttl 24h --label 'guest'
+chat-bridge keys list
+
+# Revoking a key cancels any in-progress connections
+chat-bridge keys revoke ID
+```
 
 ## Profiles
 
-A profile tells the bridge which Chat Completions extensions the backend accepts, and so how to
-translate requests for it. It doesn't describe the loaded model. The bridge forwards images, video,
-and files to every backend as inline `data:` URLs (or HTTP(S) URLs, see [Security](#security)), and
-the backend rejects what its model can't take. Use `--media` to refuse some kinds at the bridge
-instead.
+A profile tells the bridge which Chat Completions extensions the backend accepts, and so how to translate requests for it. The bridge forwards images, video, and files to every backend as inline `data:` URLs (or HTTP(S) URLs, see [Security](#security)), and the backend rejects what its model can't take. Use `--media` to refuse some kinds at the bridge instead.
 
-Standard Chat Completions tool messages hold only text. Unless the profile supports media in tool
-results, the bridge moves any media from a batch of tool results into one user message right after
-the results, labelled with each tool call ID, and leaves a note in each tool message.
+Standard Chat Completions tool messages hold only text. Unless the profile supports media in tool results, the bridge moves any media from a batch of tool results into one user message right after the results, labelled with each tool call ID, and leaves a note in each tool message.
 
 ### `generic` (default)
 

@@ -1,5 +1,6 @@
 import asyncio
 import copy
+import hashlib
 import json
 import logging
 from contextlib import aclosing, asynccontextmanager
@@ -18,6 +19,7 @@ from .cache import Node, ResponseCache
 from .config import MEDIA_KINDS, Settings
 from .encoding import chat_payload, extended_size, json_bytes
 from .errors import APIError, unsupported, upstream_error
+from .managed_auth import ManagedKeys
 from .output import Assembler, new_id
 from .routing import Router, StaticRouter, http_upstream
 from .security import AccessControl, validate_media_urls
@@ -60,6 +62,30 @@ def sse(event):
     ).encode()
 
 
+class UpstreamStream(StreamingResponse):
+    """Own resources even if cancellation strikes while sending headers or a chunk."""
+
+    def __init__(self, content, *, cleanup, **kwargs):
+        super().__init__(content, **kwargs)
+        self.cleanup = cleanup
+
+    async def __call__(self, scope, receive, send):
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            with anyio.CancelScope(shield=True):
+                try:
+                    await self.body_iterator.aclose()
+                finally:
+                    await self.cleanup()
+
+
+def peer_scoped(peer, value):
+    if peer is None:
+        return value
+    return "bridge-" + hashlib.sha256(peer + value.encode()).hexdigest()
+
+
 def create_app(
     settings: Settings | None = None,
     upstream_client: httpx.AsyncClient | None = None,
@@ -75,7 +101,8 @@ def create_app(
             )
         )
     cache = ResponseCache(settings.cache_branches, settings.cache_bytes)
-    # Client-chosen IDs are live aliases; the upstream always receives our response ID.
+    managed_keys = ManagedKeys(settings.keystore) if settings.keystore is not None else None
+    # Client-chosen IDs are peer-local aliases; upstream always receives our response ID.
     aliases = {}
     live = {}
 
@@ -118,15 +145,22 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(app):
-        if upstream_client is not None:
-            app.state.client = upstream_client
-            await check_upstream_reachability(upstream_client)
-            yield
-        else:
-            async with httpx.AsyncClient(timeout=settings.timeout, trust_env=False) as client:
-                app.state.client = client
-                await check_upstream_reachability(client)
+        poller = asyncio.create_task(managed_keys.poll()) if managed_keys is not None else None
+        try:
+            if upstream_client is not None:
+                app.state.client = upstream_client
+                await check_upstream_reachability(upstream_client)
                 yield
+            else:
+                async with httpx.AsyncClient(timeout=settings.timeout, trust_env=False) as client:
+                    app.state.client = client
+                    await check_upstream_reachability(client)
+                    yield
+        finally:
+            if poller is not None:
+                poller.cancel()
+                with anyio.CancelScope(shield=True):
+                    await asyncio.gather(poller, return_exceptions=True)
 
     def upstream_headers(request, target):
         # Always mark the hop as proxied, even for a local client. Never let an upstream
@@ -241,9 +275,13 @@ def create_app(
             return json_bytes(value)
 
         headers = upstream_headers(request, target)
+        peer = request.state.peer_id
         for name in (*SESSION_HEADERS, "x-client-request-id"):
             if name in request.headers:
-                headers[name] = request.headers[name]
+                value = request.headers[name]
+                headers[name] = peer_scoped(peer, value) if value else value
+        if peer is not None and isinstance(payload.get("session_id"), str):
+            payload["session_id"] = peer_scoped(peer, payload["session_id"])
         body = await anyio.to_thread.run_sync(json_bytes, payload)
         upstream = None
 
@@ -285,24 +323,23 @@ def create_app(
         response_headers.update({"cache-control": "no-cache", "x-accel-buffering": "no"})
 
         async def chunks():
-            try:
-                if aliased and upstream.is_success:
-                    async for event in chat_events(upstream, settings.max_upstream_bytes):
-                        yield b"data: " + public_reply(event) + b"\n\n"
-                    yield b"data: [DONE]\n\n"
-                    return
-                size = 0
-                async for chunk in upstream.aiter_bytes():
-                    size += len(chunk)
-                    if size > settings.max_upstream_bytes:
-                        raise APIError("Backend stream exceeds the byte limit.", status=502)
-                    yield chunk
-            finally:
-                with anyio.CancelScope(shield=True):
-                    await upstream.aclose()
+            if aliased and upstream.is_success:
+                async for event in chat_events(upstream, settings.max_upstream_bytes):
+                    yield b"data: " + public_reply(event) + b"\n\n"
+                yield b"data: [DONE]\n\n"
+                return
+            size = 0
+            async for chunk in upstream.aiter_bytes():
+                size += len(chunk)
+                if size > settings.max_upstream_bytes:
+                    raise APIError("Backend stream exceeds the byte limit.", status=502)
+                yield chunk
 
-        return StreamingResponse(
-            chunks(), status_code=upstream.status_code, headers=response_headers
+        return UpstreamStream(
+            chunks(),
+            status_code=upstream.status_code,
+            headers=response_headers,
+            cleanup=upstream.aclose,
         )
 
     async def responses(request: Request):
@@ -310,7 +347,7 @@ def create_app(
         previous = req.get("previous_response_id")
         if previous is not None:
             string(previous, "previous_response_id", True)
-        parent = cache.get(previous) if previous else None
+        parent = cache.get(previous, request.state.peer_id) if previous else None
         model = req.get("model", parent.model if parent else settings.model)
         string(model, "model", True)
         if parent and model != parent.model:
@@ -360,27 +397,29 @@ def create_app(
         )
         if req.get("store", True):
             cache.check_fits(parent, history_size)
+        peer = request.state.peer_id
         headers = upstream_headers(request, target)
-        headers["x-session-id"] = session
+        headers["x-session-id"] = peer_scoped(peer, session)
         rid = new_id("resp")
         headers["x-client-request-id"] = rid
         alias = request.headers.get("x-client-request-id")
+        alias_key = (peer, alias)
         if alias:
-            if len(alias) > 256 or alias in aliases:
+            if len(alias) > 256 or alias_key in aliases:
                 raise APIError(
                     "x-client-request-id is too long or already active.",
                     code="invalid_client_request_id",
                 )
-            aliases[alias] = rid
+            aliases[alias_key] = rid
         used_ids = {c["id"] for m in history for c in m.get("tool_calls", [])}
         assembler = Assembler(rid, model, req, reserved_call_ids=used_ids)
 
-        live[rid] = (session, target)
+        live[rid] = (peer, session, target)
 
         def release():
             live.pop(rid, None)
-            if alias and aliases.get(alias) == rid:
-                del aliases[alias]
+            if alias and aliases.get(alias_key) == rid:
+                del aliases[alias_key]
 
         def encode_result(response):
             data = json_bytes(response)
@@ -398,6 +437,7 @@ def create_app(
                 model,
                 history_bytes=history_bytes,
                 response_bytes=len(data),
+                owner=peer,
             )
             return data, node
 
@@ -521,20 +561,20 @@ def create_app(
                 )
                 for event in assembler.drain():
                     yield sse(event)
-            finally:
-                await cleanup()
 
-        return StreamingResponse(
+        return UpstreamStream(
             generate(),
+            cleanup=cleanup,
             media_type="text/event-stream",
             headers={"x-request-id": rid, "cache-control": "no-cache", "x-accel-buffering": "no"},
         )
 
     async def stored_response(request):
         rid = request.path_params["response_id"]
-        node = cache.get(rid)
+        peer = request.state.peer_id
+        node = cache.get(rid, peer)
         if request.method == "DELETE":
-            cache.delete(rid)
+            cache.delete(rid, peer)
             return JSONResponse({"id": rid, "object": "response.deleted", "deleted": True})
         return JSONResponse(node.response)
 
@@ -549,28 +589,37 @@ def create_app(
         body = await json_body(request, settings.max_body_bytes)
         if body.keys() - {"request_id", "response_id", "session_id"}:
             raise APIError("Expected request_id, response_id, or session_id.")
+        peer = request.state.peer_id
         rid = body.get("response_id", body.get("request_id"))
         if rid is not None:
             string(rid, "request_id", True)
-            payload = {"request_id": aliases.get(rid, rid)}
+            rid = aliases.get((peer, rid), rid)
+            payload = {"request_id": rid}
+            entry = live.get(rid)
+            matched = entry is not None and entry[0] == peer and entry[2] is target
         else:
             session = next(
                 (request.headers[h] for h in SESSION_HEADERS if request.headers.get(h)),
                 body.get("session_id"),
             )
-            payload = {"session_id": string(session, "session_id", True)}
-        if not static:
-            if rid is not None:
-                entry = live.get(payload["request_id"])
-                matched = entry is not None and entry[1] is target
-            else:
-                matched = any(s == session and t is target for s, t in live.values())
-            if not matched:
-                raise APIError("No matching live response on this backend.", status=404)
+            string(session, "session_id", True)
+            match = next(
+                (
+                    r
+                    for r, (p, s, t) in reversed(live.items())
+                    if p == peer and s == session and t is target
+                ),
+                None,
+            )
+            matched = match is not None
+            # For managed peers target an exact owned request, not a backend-wide session.
+            payload = {"request_id": match} if peer is not None else {"session_id": session}
+        if (peer is not None or not static) and not matched:
+            raise APIError("No matching live response on this backend.", status=404)
         result = await target.interrupt(
             lambda url, data: fetch(request, target, url, method="POST", payload=data), payload
         )
-        if rid is not None:
+        if "request_id" in payload:
             result["upstream_request_id"] = result.get("request_id")
             result["request_id"] = payload["request_id"]
         return JSONResponse(result)
@@ -595,7 +644,8 @@ def create_app(
             }
             return Response(data, status_code=response.status_code, headers=headers)
         finally:
-            await response.aclose()
+            with anyio.CancelScope(shield=True):
+                await response.aclose()
 
     async def fetch(request, target, url, *, method="GET", payload=None):
         response = await open_upstream(
@@ -605,7 +655,8 @@ def create_app(
             await check_upstream(response)
             return parse_json(await read_limited(response, settings.max_upstream_bytes))
         finally:
-            await response.aclose()
+            with anyio.CancelScope(shield=True):
+                await response.aclose()
 
     async def models(request):
         return JSONResponse(
@@ -699,6 +750,7 @@ def create_app(
                 AccessControl,
                 api_key=settings.api_key,
                 allow_unauthenticated=settings.allow_unauthenticated,
+                managed_keys=managed_keys,
             ),
         ],
         exception_handlers={APIError: api_error, httpx.HTTPError: transport_error},

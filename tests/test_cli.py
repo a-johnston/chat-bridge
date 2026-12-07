@@ -14,6 +14,7 @@ def cli_help(monkeypatch, capsys):
         "CHAT_BRIDGE_PROFILE",
         "CHAT_BRIDGE_MODEL",
         "CHAT_BRIDGE_API_KEY",
+        "CHAT_BRIDGE_KEYSTORE",
         "CHAT_BRIDGE_UPSTREAM_API_KEY",
     ):
         monkeypatch.delenv(name, raising=False)
@@ -53,6 +54,7 @@ def test_help_describes_all_options_and_defaults(cli_help):
         "--heartbeat-interval": ("typed response.in_progress SSE keep-alives", "15"),
         "--api-key": ("Bridge API key that clients must send", "CHAT_BRIDGE_API_KEY"),
         "--generate-api-key": ("Generate a random bridge API key", "None"),
+        "--keystore": ("Require managed keys", "None"),
         "--allow-unauthenticated": ("Accept requests from any client", "False"),
         "--cors-origin": ("Exact browser origin", "[]"),
         "--allow-remote-media-urls": (
@@ -192,6 +194,10 @@ def no_server(*args, **kwargs):
         ["--generate-api-key", "--allow-unauthenticated"],
         ["--api-key", "key", "--generate-api-key"],
         ["--api-key", "key", "--allow-unauthenticated"],
+        ["--keystore", "--allow-unauthenticated"],
+        ["--keystore", "--api-key", "key"],
+        ["--keystore", "--generate-api-key"],
+        ["--keystore", " "],
         ["--api-key", " "],
     ],
 )
@@ -258,6 +264,22 @@ def test_auth_options_override_environment_key(cli_help, monkeypatch, options, e
     else:
         assert settings.api_key == expected
     assert settings.allow_unauthenticated == (expected is None)
+
+
+def test_keystore_cli_precedence(cli_help, monkeypatch, tmp_path):
+    default = tmp_path / "chat-bridge" / "keys.db"
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
+    monkeypatch.setenv("CHAT_BRIDGE_API_KEY", "static-key")
+    assert run_cli(monkeypatch, "--keystore").keystore == str(default)
+    monkeypatch.setenv("CHAT_BRIDGE_KEYSTORE", "env.db")
+    settings = run_cli(monkeypatch, "--host", "0.0.0.0", "--cors-origin", "*")
+    assert settings.keystore == "env.db" and settings.api_key is None
+    assert run_cli(monkeypatch, "--keystore").keystore == "env.db"
+    assert run_cli(monkeypatch, "--keystore", "cli.db").keystore == "cli.db"
+    static = run_cli(monkeypatch, "--api-key", "explicit")
+    assert static.api_key == "explicit" and static.keystore is None
+    opened = run_cli(monkeypatch, "--allow-unauthenticated")
+    assert opened.allow_unauthenticated and opened.keystore is None
 
 
 def test_generated_key_is_not_printed_when_settings_are_invalid(cli_help, monkeypatch, capsys):

@@ -27,15 +27,27 @@ class Node:
     children: int = 0  # Attached children.
     deleted: bool = False  # No longer retrievable; kept only for its descendants.
     used: int = 0  # Position in the cache's use order.
+    owner: bytes | None = None  # Authenticated peer in managed-key mode.
 
     @classmethod
     def create(
-        cls, parent, response, messages, session_id, model, *, history_bytes, response_bytes
+        cls,
+        parent,
+        response,
+        messages,
+        session_id,
+        model,
+        *,
+        history_bytes,
+        response_bytes,
+        owner=None,
     ):
         """A node is charged its share of the encoded history plus its encoded response."""
         base_history, base_chain = (parent.history_bytes, parent.chain_bytes) if parent else (0, 0)
         chain_bytes = base_chain + history_bytes - base_history + response_bytes
-        return cls(response, messages, session_id, model, parent, history_bytes, chain_bytes)
+        return cls(
+            response, messages, session_id, model, parent, history_bytes, chain_bytes, owner=owner
+        )
 
     @property
     def id(self):
@@ -67,9 +79,9 @@ class ResponseCache:
         self.branches = 0  # Attached nodes without children.
         self.clock = 0
 
-    def get(self, rid):
+    def get(self, rid, owner=None):
         node = self.nodes.get(rid)
-        if node is None or node.deleted:
+        if node is None or node.deleted or node.owner != owner:
             raise APIError(
                 "Response not found (evicted, deleted, store:false, or server restarted). "
                 "Resend the full input without previous_response_id.",
@@ -80,9 +92,9 @@ class ResponseCache:
         self._touch(node)
         return node
 
-    def delete(self, rid):
+    def delete(self, rid, owner=None):
         node = self.nodes.get(rid)
-        if node is None or node.deleted:
+        if node is None or node.deleted or node.owner != owner:
             return False
         node.deleted = True
         if not node.children:

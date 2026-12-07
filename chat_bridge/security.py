@@ -5,9 +5,9 @@ import ipaddress
 from urllib.parse import urlsplit
 
 from starlette.requests import Request
-from starlette.responses import JSONResponse
 
 from .errors import APIError
+from .managed_auth import send_error
 
 FORWARDING_HEADERS = {
     "forwarded",
@@ -80,9 +80,10 @@ def remote_reason(request):
 
 
 class AccessControl:
-    def __init__(self, app, api_key, allow_unauthenticated=False):
+    def __init__(self, app, api_key, allow_unauthenticated=False, managed_keys=None):
         self.app, self.api_key = app, api_key
         self.allow_unauthenticated = allow_unauthenticated
+        self.managed_keys = managed_keys
 
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http":
@@ -91,7 +92,11 @@ class AccessControl:
         request = Request(scope)
         reason = remote_reason(request)
         # Always recorded: the remote media URL guard applies even when access is open.
-        scope.setdefault("state", {})["remote_reason"] = reason
+        scope.setdefault("state", {}).update(remote_reason=reason, peer_id=None)
+        if self.managed_keys is not None:
+            return await self.managed_keys.serve(
+                self.app, scope, receive, send, request.headers.getlist("authorization")
+            )
         error = None
         if self.api_key:
             given = request.headers.getlist("authorization")
@@ -109,10 +114,7 @@ class AccessControl:
                 status=403,
             )
         if error:
-            headers = {"www-authenticate": "Bearer"} if error.status == 401 else None
-            await JSONResponse(error.body(), status_code=error.status, headers=headers)(
-                scope, receive, send
-            )
+            await send_error(error, scope, receive, send)
         else:
             await self.app(scope, receive, send)
 

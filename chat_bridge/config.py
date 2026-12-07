@@ -1,5 +1,6 @@
 import math
 from dataclasses import dataclass
+from pathlib import Path
 from urllib.parse import urlsplit
 
 PROFILES = ("generic", "basalt", "ninfer")
@@ -32,6 +33,7 @@ class Settings:
     allow_remote_media_urls: bool = False
     # Accept remote, proxied, and browser requests without a key. Media URL policy is separate.
     allow_unauthenticated: bool = False
+    keystore: str | Path | None = None
 
     def __post_init__(self):
         if self.profile not in PROFILES:
@@ -64,10 +66,16 @@ class Settings:
                 object.__setattr__(self, name, key.strip())
         if self.allow_unauthenticated and self.api_key is not None:
             raise ValueError("allow_unauthenticated conflicts with api_key")
-        if self.cors_origins and not (self.api_key or self.allow_unauthenticated):
+        if self.keystore is not None:
+            if not isinstance(self.keystore, (str, Path)) or not str(self.keystore).strip():
+                raise ValueError("keystore must be a nonempty path")
+            if self.api_key is not None or self.allow_unauthenticated:
+                raise ValueError("keystore conflicts with api_key and allow_unauthenticated")
+        if self.cors_origins and not (self.api_key or self.keystore or self.allow_unauthenticated):
             raise ValueError(
                 "cors_origins requires api_key (--api-key, CHAT_BRIDGE_API_KEY, or "
-                "--generate-api-key) or allow_unauthenticated (--allow-unauthenticated)"
+                "--generate-api-key), a keystore (--keystore), or "
+                "allow_unauthenticated (--allow-unauthenticated)"
             )
         origins = []
         for origin in self.cors_origins:

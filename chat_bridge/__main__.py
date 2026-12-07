@@ -2,11 +2,13 @@ import argparse
 import os
 import secrets
 import string
+import sys
 
 import uvicorn
 
 from .app import create_app
 from .config import MEDIA_KINDS, PROFILES, Settings, default_upstream
+from .keystore import default_keystore, keys_cli
 
 # Lowercase only, so a key typed by hand on another machine needs no Shift.
 KEY_ALPHABET = string.ascii_lowercase + string.digits
@@ -26,6 +28,9 @@ class HelpFormatter(argparse.ArgumentDefaultsHelpFormatter, argparse.RawDescript
 
 
 def main():
+    if sys.argv[1:2] == ["keys"]:
+        return keys_cli(sys.argv[2:])
+    env_keystore = os.getenv("CHAT_BRIDGE_KEYSTORE") or None
     defaults_parser = argparse.ArgumentParser(add_help=False)
     defaults_parser.add_argument("--profile", default=os.getenv("CHAT_BRIDGE_PROFILE", "generic"))
     defaults, _ = defaults_parser.parse_known_args()
@@ -40,8 +45,11 @@ def main():
             "  CHAT_BRIDGE_API_KEY           Default for --api-key. Without a key, only direct\n"
             "                                local non-browser requests are allowed (no proxy\n"
             "                                headers) unless --allow-unauthenticated.\n"
+            "  CHAT_BRIDGE_KEYSTORE          Opt into managed keys at this path, ahead of\n"
+            "                                CHAT_BRIDGE_API_KEY. CLI auth options override both.\n"
             "  CHAT_BRIDGE_UPSTREAM_API_KEY  Upstream bearer token; unset sends no Authorization.\n"
             "\n"
+            "Manage keys offline with chat-bridge keys {add,list,revoke}.\n"
             "Option defaults above reflect the current environment. CLI options override them.\n"
             "Run one worker: the response cache is in-memory and not shared across processes."
         ),
@@ -116,7 +124,7 @@ def main():
         "for upstream headers or comment-only heartbeats. Also bounds the initial wait to "
         "preserve quick upstream HTTP error statuses before opening SSE",
     )
-    # Each of these overrides CHAT_BRIDGE_API_KEY, as CLI options override the environment.
+    # Each of these overrides both authentication environment variables.
     auth = parser.add_mutually_exclusive_group()
     auth.add_argument(
         "--api-key",
@@ -136,6 +144,14 @@ def main():
         "run, print it to stdout at startup, and require it on every request. It is printed in "
         f"dash-separated groups of {KEY_GROUP}; the dashes are part of the key. LENGTH defaults "
         f"to {KEY_LENGTH} ({KEY_LENGTH_RANGE[0]}-{KEY_LENGTH_RANGE[1]})",
+    )
+    auth.add_argument(
+        "--keystore",
+        nargs="?",
+        const=env_keystore or str(default_keystore()),
+        metavar="PATH",
+        help="Require managed keys from a local SQLite file. Omit PATH to use "
+        "CHAT_BRIDGE_KEYSTORE or the user state directory",
     )
     auth.add_argument(
         "--allow-unauthenticated",
@@ -167,22 +183,26 @@ def main():
         "the model can't take; --media '' disables all media",
     )
     args = parser.parse_args()
-    api_key = getattr(args, "api_key", os.getenv("CHAT_BRIDGE_API_KEY"))
-    if args.allow_unauthenticated:
-        api_key = None
-    elif args.generate_api_key is not None:
+    api_key = getattr(args, "api_key", None)
+    keystore = args.keystore
+    if args.generate_api_key is not None:
         low, high = KEY_LENGTH_RANGE
         if not low <= args.generate_api_key <= high:
             parser.error(f"--generate-api-key LENGTH must be from {low} to {high}.")
         api_key = generate_api_key(args.generate_api_key)
+    elif not (args.allow_unauthenticated or keystore is not None or hasattr(args, "api_key")):
+        keystore = env_keystore
+        if keystore is None:
+            api_key = os.getenv("CHAT_BRIDGE_API_KEY")
     if (
         args.host not in ("127.0.0.1", "::1", "localhost")
         and not api_key
+        and keystore is None
         and not args.allow_unauthenticated
     ):
         parser.error(
-            "Set an API key (--api-key, CHAT_BRIDGE_API_KEY, or --generate-api-key) or pass "
-            "--allow-unauthenticated before binding a non-loopback address."
+            "Configure bridge authentication (--api-key, --generate-api-key, or --keystore) "
+            "or pass --allow-unauthenticated before binding a non-loopback address."
         )
     media = None
     if args.media is not None:
@@ -196,6 +216,7 @@ def main():
             media=media,
             model=args.model,
             api_key=api_key,
+            keystore=keystore,
             upstream_api_key=os.getenv("CHAT_BRIDGE_UPSTREAM_API_KEY"),
             cache_branches=args.cache_branches,
             cache_bytes=args.cache_mib * 1024 * 1024,
