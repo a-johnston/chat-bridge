@@ -39,10 +39,13 @@ def test_keys_commands_manage_db_offline(tmp_path, monkeypatch, capsys):
     listing = cli("list").out.strip().split("\t")
     assert listing[:2] == [key_id, "active"]
     assert json.loads(listing[3]) == "guest\tA"
-    assert cli("revoke", key_id).out == f"Revoked {key_id}\n"
+    result = cli("revoke", "-y", key_id)
+    assert result.out == f"Revoked {key_id}\n"
+    assert f"{key_id}\tactive\t" in result.err and token not in result.err
+    assert "[y/N]" not in result.err
     assert not store.snapshot()
     assert "\trevoked\t" in cli("list").out
-    assert cli("revoke", key_id).out == f"Revoked {key_id}\n"
+    assert "already revoked" in cli("revoke", key_id).out
     with pytest.raises(SystemExit, match="2"):
         cli("revoke", "unknown")
     with pytest.raises(SystemExit, match="2"):
@@ -61,6 +64,71 @@ def test_concurrent_adds_are_not_lost(tmp_path):
 def store(tmp_path, monkeypatch):
     monkeypatch.setattr("chat_bridge.managed_auth.POLL_INTERVAL", 0.02)
     return KeyStore(tmp_path / "keys.db")
+
+
+def revoke_cli(monkeypatch, store, *args):
+    monkeypatch.setenv("CHAT_BRIDGE_KEYSTORE", str(store.path))
+    monkeypatch.setattr(sys, "argv", ["chat-bridge", "keys", "revoke", *args])
+    main()
+
+
+def test_revoke_glob_previews_duplicates_and_revokes_only_confirmed_keys(
+    store, monkeypatch, capsys
+):
+    first, second = [store.add(3600, "guest") for _ in range(2)]
+    already_revoked = store.add(3600, "guest")
+    unrelated = store.add(3600, "Guest")
+    assert store.revoke(already_revoked[0]) == [already_revoked[0]]
+    new_hashes = set()
+
+    def confirm():
+        preview = capsys.readouterr().err
+        assert "Keys to revoke (2):" in preview and "[y/N]" in preview
+        for key_id, token, _ in (first, second):
+            assert f"{key_id}\tactive\t" in preview and '"guest"' in preview
+            assert token not in preview
+            assert token_digest(token) in store.snapshot()
+        assert already_revoked[0] not in preview and unrelated[0] not in preview
+        _, late_token, _ = store.add(3600, "guest")
+        new_hashes.add(token_digest(late_token))
+        return "YeS"
+
+    monkeypatch.setattr("builtins.input", confirm)
+    revoke_cli(monkeypatch, store, "gue*")
+    assert capsys.readouterr().out.splitlines() == [f"Revoked {key[0]}" for key in (first, second)]
+    assert set(store.snapshot()) == new_hashes | {token_digest(unrelated[1])}
+
+
+@pytest.mark.parametrize("answer", ["", "no", None])
+def test_revoke_glob_decline_or_eof_does_not_revoke(store, monkeypatch, capsys, answer):
+    key_id, token, _ = store.add(3600, "guest")
+
+    def confirm():
+        if answer is None:
+            raise EOFError
+        return answer
+
+    monkeypatch.setattr("builtins.input", confirm)
+    revoke_cli(monkeypatch, store, "*")
+    output = capsys.readouterr()
+    assert output.out == ""
+    assert key_id in output.err and "Cancelled; no keys revoked." in output.err
+    assert token_digest(token) in store.snapshot()
+
+
+def test_revoke_glob_combines_id_and_label_matches_without_duplicates(store, monkeypatch, capsys):
+    ids = iter(["0000001a", "0000002b", "0000003c", "0000004d"])
+    monkeypatch.setattr("chat_bridge.keystore.secrets.token_hex", lambda _: next(ids))
+    pattern = "k000000[12]?"
+    id_only = store.add(3600, "id-only")
+    both = store.add(3600, "k0000002b")
+    label_only = store.add(3600, "k0000001z")
+    neither = store.add(3600, "k0000004d")
+    revoke_cli(monkeypatch, store, pattern, "--yes")
+    output = capsys.readouterr()
+    assert "Keys to revoke (3):" in output.err and "[y/N]" not in output.err
+    assert output.out.splitlines() == [f"Revoked {key[0]}" for key in (id_only, both, label_only)]
+    assert set(store.snapshot()) == {token_digest(neither[1])}
 
 
 def auth(token, **headers):

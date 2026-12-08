@@ -51,7 +51,9 @@ chat-bridge keys add --ttl 24h --label 'guest'
 chat-bridge keys list
 
 # Revoking a key cancels any in-progress connections
-chat-bridge keys revoke ID
+chat-bridge keys revoke ID/label
+chat-bridge keys revoke 'guest-*'  # Supports glob matching *, ?, [..]
+chat-bridge keys revoke -y 'guest-202[56]'  # -y or --yes to skip confirmation
 ```
 
 ## Profiles

@@ -12,6 +12,7 @@ import sys
 import time
 from contextlib import closing
 from datetime import UTC, datetime
+from fnmatch import fnmatchcase
 from pathlib import Path
 
 SCHEMA = """
@@ -72,13 +73,19 @@ class KeyStore:
                     break
         return key_id, token, expires_at
 
-    def revoke(self, key_id):
+    def revoke(self, *key_ids):
+        """Atomically revoke the listed IDs and return the ones that changed."""
+        changed = []
         with closing(self._connect(write=True)) as db, db:
-            result = db.execute(
-                "UPDATE keys SET revoked_at = COALESCE(revoked_at, ?) WHERE id = ?",
-                (time.time(), key_id),
-            )
-            return bool(result.rowcount)
+            now = time.time()
+            for key_id in key_ids:
+                result = db.execute(
+                    "UPDATE keys SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL",
+                    (now, key_id),
+                )
+                if result.rowcount:
+                    changed.append(key_id)
+        return changed
 
     def list(self):
         try:
@@ -115,6 +122,47 @@ def utc_timestamp(timestamp):
     return datetime.fromtimestamp(timestamp, UTC).isoformat(timespec="seconds")
 
 
+def format_key(row, now):
+    key_id, label, expires_at, revoked_at = row
+    if revoked_at is not None:
+        status = "revoked"
+    else:
+        status = "expired" if expires_at <= now else "active"
+    return f"{key_id}\t{status}\t{utc_timestamp(expires_at)}\t{json.dumps(label)}"
+
+
+def revoke_matching(store, pattern, *, yes, parser):
+    matches = [row for row in store.list() if any(fnmatchcase(value, pattern) for value in row[:2])]
+    if not matches:
+        parser.error(f"no keys match {pattern!r}")
+    pending = [row for row in matches if row[3] is None]
+    if not pending:
+        print("No keys revoked: all matching keys were already revoked.")
+        return
+
+    now = time.time()
+    print(f"Keys to revoke ({len(pending)}):", file=sys.stderr)
+    for row in pending:
+        print(format_key(row, now), file=sys.stderr)
+    if not yes:
+        print("Revoke the listed keys? [y/N] ", end="", file=sys.stderr, flush=True)
+        try:
+            confirmed = input().strip().lower() in {"y", "yes"}
+        except (EOFError, KeyboardInterrupt):
+            print(file=sys.stderr)
+            confirmed = False
+        if not confirmed:
+            print("Cancelled; no keys revoked.", file=sys.stderr)
+            return
+
+    # Use the exact previewed IDs, not the pattern: new matches added during the prompt stay valid.
+    revoked = store.revoke(*(row[0] for row in pending))
+    for key_id in revoked:
+        print(f"Revoked {key_id}")
+    if len(revoked) != len(pending):
+        print("Some listed keys were already revoked or no longer exist.", file=sys.stderr)
+
+
 def keys_cli(argv):
     parser = argparse.ArgumentParser(prog="chat-bridge keys", description=__doc__)
     parser.add_argument(
@@ -127,8 +175,13 @@ def keys_cli(argv):
     add = commands.add_parser("add", help="Create a key and print its bearer token once")
     add.add_argument("--ttl", required=True, type=parse_ttl, help="Lifetime, e.g. 30m or 24h")
     add.add_argument("--label", default="", help="Optional operator-facing label")
-    revoke = commands.add_parser("revoke", help="Revoke a key by ID")
-    revoke.add_argument("key_id")
+    revoke = commands.add_parser("revoke", help="Revoke keys matching an ID or label glob")
+    revoke.add_argument(
+        "pattern", help="Case-sensitive glob over IDs and labels (*, ?, [..]); quote shell globs"
+    )
+    revoke.add_argument(
+        "-y", "--yes", action="store_true", help="Skip confirmation, not the preview"
+    )
     commands.add_parser("list", help="List key IDs, labels, expiry, and status, not tokens")
     args = parser.parse_args(argv)
     store = KeyStore(args.keystore)
@@ -138,17 +191,10 @@ def keys_cli(argv):
             print(token)
             print(f"Added {key_id} (expires {utc_timestamp(expires_at)})", file=sys.stderr)
         elif args.command == "revoke":
-            if not store.revoke(args.key_id):
-                parser.error(f"no such key: {args.key_id!r}")
-            print(f"Revoked {args.key_id}")
+            revoke_matching(store, args.pattern, yes=args.yes, parser=revoke)
         else:
             now = time.time()
-            for key_id, label, expires_at, revoked_at in store.list():
-                status = (
-                    "revoked"
-                    if revoked_at is not None
-                    else ("expired" if expires_at <= now else "active")
-                )
-                print(f"{key_id}\t{status}\t{utc_timestamp(expires_at)}\t{json.dumps(label)}")
+            for row in store.list():
+                print(format_key(row, now))
     except (OSError, sqlite3.Error, ValueError) as error:
         parser.error(f"could not use keystore {str(store.path)!r}: {error}")
