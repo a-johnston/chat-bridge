@@ -54,7 +54,8 @@ def test_help_describes_all_options_and_defaults(cli_help):
         "--heartbeat-interval": ("typed response.in_progress SSE keep-alives", "15"),
         "--api-key": ("Bridge API key that clients must send", "CHAT_BRIDGE_API_KEY"),
         "--generate-api-key": ("Generate a random bridge API key", "None"),
-        "--keystore": ("Require managed keys", "None"),
+        "--keystore": ("Require managed keys", "False"),
+        "--keystore-path": ("Keystore that --keystore reads", "None"),
         "--allow-unauthenticated": ("Accept requests from any client", "False"),
         "--cors-origin": ("Exact browser origin", "[]"),
         "--allow-remote-media-urls": (
@@ -197,7 +198,11 @@ def no_server(*args, **kwargs):
         ["--keystore", "--allow-unauthenticated"],
         ["--keystore", "--api-key", "key"],
         ["--keystore", "--generate-api-key"],
-        ["--keystore", " "],
+        ["--keystore-path", ""],
+        ["--keystore-path", " "],
+        ["--keystore-path", "k.db", "--api-key", "key"],
+        ["--keystore-path", "k.db", "--generate-api-key"],
+        ["--keystore-path", "k.db", "--allow-unauthenticated"],
         ["--api-key", " "],
     ],
 )
@@ -275,7 +280,9 @@ def test_keystore_cli_precedence(cli_help, monkeypatch, tmp_path):
     settings = run_cli(monkeypatch, "--host", "0.0.0.0", "--cors-origin", "*")
     assert settings.keystore == "env.db" and settings.api_key is None
     assert run_cli(monkeypatch, "--keystore").keystore == "env.db"
-    assert run_cli(monkeypatch, "--keystore", "cli.db").keystore == "cli.db"
+    # A path alone selects managed keys; naming the flag as well asks for the same store.
+    assert run_cli(monkeypatch, "--keystore-path", "cli.db").keystore == "cli.db"
+    assert run_cli(monkeypatch, "--keystore", "--keystore-path", "cli.db").keystore == "cli.db"
     static = run_cli(monkeypatch, "--api-key", "explicit")
     assert static.api_key == "explicit" and static.keystore is None
     opened = run_cli(monkeypatch, "--allow-unauthenticated")

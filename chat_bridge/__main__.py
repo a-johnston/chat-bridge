@@ -45,8 +45,9 @@ def main():
             "  CHAT_BRIDGE_API_KEY           Default for --api-key. Without a key, only direct\n"
             "                                local non-browser requests are allowed (no proxy\n"
             "                                headers) unless --allow-unauthenticated.\n"
-            "  CHAT_BRIDGE_KEYSTORE          Opt into managed keys at this path, ahead of\n"
-            "                                CHAT_BRIDGE_API_KEY. CLI auth options override both.\n"
+            "  CHAT_BRIDGE_KEYSTORE          Default for --keystore-path: managed keys at this\n"
+            "                                path, ahead of CHAT_BRIDGE_API_KEY. CLI auth options\n"
+            "                                override both.\n"
             "  CHAT_BRIDGE_UPSTREAM_API_KEY  Upstream bearer token; unset sends no Authorization.\n"
             "\n"
             "Manage keys offline with chat-bridge keys {add,list,revoke}.\n"
@@ -147,11 +148,8 @@ def main():
     )
     auth.add_argument(
         "--keystore",
-        nargs="?",
-        const=env_keystore or str(default_keystore()),
-        metavar="PATH",
-        help="Require managed keys from a local SQLite file. Omit PATH to use "
-        "CHAT_BRIDGE_KEYSTORE or the user state directory",
+        action="store_true",
+        help="Require managed keys from a local SQLite keystore; --keystore-path picks the store",
     )
     auth.add_argument(
         "--allow-unauthenticated",
@@ -159,6 +157,13 @@ def main():
         help="Accept requests from any client without an API key, including remote, proxied, "
         "and browser clients, and allow a non-loopback --host or --cors-origin without a key. "
         "Does not allow remote media URLs (see --allow-remote-media-urls)",
+    )
+    # Outside the group: a path names the store that --keystore reads, not another mode.
+    parser.add_argument(
+        "--keystore-path",
+        metavar="PATH",
+        help="Keystore that --keystore reads, implying it. Defaults to CHAT_BRIDGE_KEYSTORE or "
+        "the user state directory",
     )
     parser.add_argument(
         "--cors-origin",
@@ -184,13 +189,25 @@ def main():
     )
     args = parser.parse_args()
     api_key = getattr(args, "api_key", None)
-    keystore = args.keystore
-    if args.generate_api_key is not None:
+    keystore = None
+    if args.keystore_path is not None and not args.keystore_path:
+        parser.error("--keystore-path needs a path")
+    if args.keystore or args.keystore_path is not None:
+        if (
+            hasattr(args, "api_key")
+            or args.generate_api_key is not None
+            or args.allow_unauthenticated
+        ):
+            parser.error("--keystore-path cannot be combined with another authentication mode")
+        # Managed keys replace an API key; the path falls back to the environment, then the store.
+        keystore = args.keystore_path or env_keystore or str(default_keystore())
+    elif args.generate_api_key is not None:
         low, high = KEY_LENGTH_RANGE
         if not low <= args.generate_api_key <= high:
             parser.error(f"--generate-api-key LENGTH must be from {low} to {high}.")
         api_key = generate_api_key(args.generate_api_key)
-    elif not (args.allow_unauthenticated or keystore is not None or hasattr(args, "api_key")):
+    elif api_key is None and not args.allow_unauthenticated:
+        # Without a CLI auth option the environment chooses, and a keystore outranks an API key.
         keystore = env_keystore
         if keystore is None:
             api_key = os.getenv("CHAT_BRIDGE_API_KEY")
