@@ -1,26 +1,12 @@
 import argparse
 import os
-import secrets
-import string
 import sys
 
 import uvicorn
 
 from .app import create_app
 from .config import MEDIA_KINDS, PROFILES, Settings, default_upstream
-from .keystore import default_keystore, keys_cli
-
-# Lowercase only, so a key typed by hand on another machine needs no Shift.
-KEY_ALPHABET = string.ascii_lowercase + string.digits
-KEY_LENGTH = 16  # About 83 bits: ample against online guessing, which is the only exposure.
-KEY_LENGTH_RANGE = (8, 256)
-KEY_GROUP = 4
-
-
-def generate_api_key(length):
-    """Random key of `length` characters, in dash-separated groups that are part of the key."""
-    chars = "".join(secrets.choice(KEY_ALPHABET) for _ in range(length))
-    return "-".join(chars[i : i + KEY_GROUP] for i in range(0, length, KEY_GROUP))
+from .keystore import default_keystore, keys_cli, new_token
 
 
 class HelpFormatter(argparse.ArgumentDefaultsHelpFormatter, argparse.RawDescriptionHelpFormatter):
@@ -137,14 +123,9 @@ def main():
     )
     auth.add_argument(
         "--generate-api-key",
-        nargs="?",
-        const=KEY_LENGTH,
-        type=int,
-        metavar="LENGTH",
-        help="Generate a random bridge API key of LENGTH lowercase letters and digits for this "
-        "run, print it to stdout at startup, and require it on every request. It is printed in "
-        f"dash-separated groups of {KEY_GROUP}; the dashes are part of the key. LENGTH defaults "
-        f"to {KEY_LENGTH} ({KEY_LENGTH_RANGE[0]}-{KEY_LENGTH_RANGE[1]})",
+        action="store_true",
+        help="Generate a random bridge API key of the same form as chat-bridge keys add mints, "
+        "print it to stdout at startup, and require it on every request. The key is not saved",
     )
     auth.add_argument(
         "--keystore",
@@ -193,19 +174,12 @@ def main():
     if args.keystore_path is not None and not args.keystore_path:
         parser.error("--keystore-path needs a path")
     if args.keystore or args.keystore_path is not None:
-        if (
-            hasattr(args, "api_key")
-            or args.generate_api_key is not None
-            or args.allow_unauthenticated
-        ):
+        if hasattr(args, "api_key") or args.generate_api_key or args.allow_unauthenticated:
             parser.error("--keystore-path cannot be combined with another authentication mode")
         # Managed keys replace an API key; the path falls back to the environment, then the store.
         keystore = args.keystore_path or env_keystore or str(default_keystore())
-    elif args.generate_api_key is not None:
-        low, high = KEY_LENGTH_RANGE
-        if not low <= args.generate_api_key <= high:
-            parser.error(f"--generate-api-key LENGTH must be from {low} to {high}.")
-        api_key = generate_api_key(args.generate_api_key)
+    elif args.generate_api_key:
+        api_key = new_token()
     elif api_key is None and not args.allow_unauthenticated:
         # Without a CLI auth option the environment chooses, and a keystore outranks an API key.
         keystore = env_keystore
@@ -247,7 +221,7 @@ def main():
         )
     except ValueError as error:
         parser.error(str(error))
-    if args.generate_api_key is not None:
+    if args.generate_api_key:
         # Printed only once settings are valid, and to stdout so log levels cannot hide it.
         print(f"Bridge API key for this run: {api_key}", flush=True)
     # Classify the actual socket peer ourselves; forwarded values can never grant local trust.

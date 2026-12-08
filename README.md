@@ -30,7 +30,7 @@ CLI options override environment variables, which override the defaults below.
 | `--timeout SECONDS` | `600` | Upstream timeout per connect/read/write operation, not per generation. |
 | `--heartbeat-interval SECONDS` | `15` | Interval between `response.in_progress` keep-alives on Responses streams. |
 | `--api-key KEY` | none | Bridge API key that clients must send as a bearer token. Env: `CHAT_BRIDGE_API_KEY`. |
-| `--generate-api-key [LENGTH]` | off | Generate, print, and use an API key of `LENGTH` lowercase letters and digits (default 16) for this run. |
+| `--generate-api-key` | off | Generate, print, and use a fresh API key. |
 | `--keystore` | off | Require [managed keys](#managed-guest-keys) from a local SQLite database. |
 | `--keystore-path PATH` | env | Keystore that `--keystore` reads, implying it. Env: `CHAT_BRIDGE_KEYSTORE`, then `~/.local/state/chat-bridge/keys.db`. |
 | `--allow-unauthenticated` | off | Accept requests from any client without an API key.  |

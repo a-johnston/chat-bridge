@@ -34,6 +34,11 @@ def default_keystore():
     return state / "chat-bridge" / "keys.db"
 
 
+def new_token():
+    """One client token. Printed once by `keys add`; the store keeps only its digest."""
+    return "sk-" + secrets.token_urlsafe(24)
+
+
 def token_digest(token: str):
     return hashlib.sha256(token.encode()).digest()
 
@@ -58,7 +63,7 @@ class KeyStore:
             pass
         else:
             os.close(fd)
-        token = "sk-" + secrets.token_urlsafe(24)
+        token = new_token()
         digest = token_digest(token)
         with closing(self._connect(write=True)) as db, db:
             db.execute(SCHEMA)
